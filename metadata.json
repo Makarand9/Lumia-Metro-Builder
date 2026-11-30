@@ -1,0 +1,6 @@
+{
+  "name": "Lumia Metro Builder",
+  "description": "Standalone Android app with a dark Windows Phone Metro UI that generates UWP XAML/C# apps via Gemini 2.5 Flash, compiles .appx packages through GitHub Actions, and deploys directly to Lumia phones via Windows Device Portal without a PC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

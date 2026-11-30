@@ -1,0 +1,75 @@
+<resources>
+    <string name="app_name">Lumia Metro Builder</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_build">Build</string>
+    <string name="nav_deploy">Deploy</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Build Screen -->
+    <string name="build_title">build</string>
+    <string name="build_subtitle">UWP CLOUD COMPILER PIPELINE</string>
+    <string name="build_prompt_label">WINDOWS PHONE APP SPECIFICATION</string>
+    <string name="build_prompt_placeholder">Describe the Windows 10 Mobile UWP app to generate (XAML + C#)… e.g., offline map navigator, Metro weather hub, or audio utility.</string>
+    <string name="build_quick_fill_label">QUICK-FILL PRESETS</string>
+    <string name="build_preset_here_osm">HERE Maps + OSM Offline + Power Saving</string>
+    <string name="build_preset_telemetry">Lumia System &amp; Battery Hub</string>
+    <string name="build_preset_notes">Metro Markdown Notes</string>
+    <string name="build_action_generate">GENERATE &amp; BUILD .APPX</string>
+    <string name="build_action_cancel">ABORT PIPELINE</string>
+    <string name="build_action_view_code">INSPECT XAML / C#</string>
+    <string name="build_action_open_deploy">DEPLOY .APPX</string>
+    <string name="build_action_open_github">OPEN RUN</string>
+    <string name="build_terminal_title">LIVE PIPELINE LOG</string>
+    <string name="build_terminal_empty">Ready. Configure Gemini &amp; GitHub keys in Settings, enter a prompt, and tap Generate &amp; Build .appx.</string>
+    <string name="build_clear_logs">CLEAR</string>
+    <string name="build_copy_code">COPY</string>
+    <string name="build_close">CLOSE</string>
+
+    <!-- Deploy Screen -->
+    <string name="deploy_title">deploy</string>
+    <string name="deploy_subtitle">LUMIA WINDOWS DEVICE PORTAL</string>
+    <string name="deploy_portal_header">TARGET DEVICE</string>
+    <string name="deploy_test_connection">TEST CONNECTION</string>
+    <string name="deploy_refresh_apps">REFRESH APPS</string>
+    <string name="deploy_packages_header">APPX PACKAGES</string>
+    <string name="deploy_import_local">IMPORT LOCAL .APPX</string>
+    <string name="deploy_install_button">INSTALL TO LUMIA</string>
+    <string name="deploy_installing">DEPLOYING TO LUMIA…</string>
+    <string name="deploy_no_packages_title">NO .APPX PACKAGES READY</string>
+    <string name="deploy_no_packages_hint">Build an app in the Build tab or import a local .appx / .appxbundle file to deploy directly over Wi-Fi.</string>
+    <string name="deploy_terminal_title">DEVICE PORTAL CONSOLE</string>
+    <string name="deploy_terminal_empty">Connect your Lumia to the same Wi-Fi hotspot, enable Developer Mode + Device Portal, and tap Test Connection.</string>
+    <string name="deploy_installed_apps_header">INSTALLED UWP PACKAGES</string>
+    <string name="deploy_launch_app">LAUNCH</string>
+    <string name="deploy_delete_package">DELETE</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">settings</string>
+    <string name="settings_subtitle">CREDENTIALS &amp; TARGET ENDPOINTS</string>
+    <string name="settings_section_ai">AI &amp; MAPS API KEYS</string>
+    <string name="settings_section_github">GITHUB CLOUD COMPILER</string>
+    <string name="settings_section_portal">LUMIA DEVICE PORTAL (NO PC)</string>
+    <string name="settings_gemini_key_label">GEMINI API KEY (GEMINI-2.5-FLASH)</string>
+    <string name="settings_gemini_key_hint">Enter your Gemini API key</string>
+    <string name="settings_here_key_label">HERE MAPS API KEY (OPTIONAL)</string>
+    <string name="settings_here_key_hint">Passed to prompts when building Maps apps</string>
+    <string name="settings_github_token_label">GITHUB PERSONAL ACCESS TOKEN</string>
+    <string name="settings_github_token_hint">github_pat_…</string>
+    <string name="settings_github_owner_label">GITHUB OWNER</string>
+    <string name="settings_github_repo_label">GITHUB REPOSITORY</string>
+    <string name="settings_portal_url_label">LUMIA DEVICE PORTAL URL</string>
+    <string name="settings_portal_user_label">DEVICE PORTAL USERNAME (OPTIONAL BASIC AUTH)</string>
+    <string name="settings_portal_pass_label">DEVICE PORTAL PASSWORD (OPTIONAL BASIC AUTH)</string>
+    <string name="settings_save_button">SAVE SETTINGS</string>
+    <string name="settings_reset_button">RESET DEFAULTS</string>
+    <string name="settings_saved_banner">Settings saved to local SharedPreferences.</string>
+    <string name="settings_privacy_note">All keys and credentials are stored exclusively on this device in private SharedPreferences and are never printed in logs.</string>
+
+    <!-- Content Descriptions -->
+    <string name="cd_toggle_visibility">Toggle secret visibility</string>
+    <string name="cd_header_artwork">Metro geometric accent tiles</string>
+    <string name="cd_clear_logs">Clear terminal logs</string>
+    <string name="cd_delete_package">Delete local package</string>
+    <string name="cd_close_dialog">Close code viewer</string>
+</resources>
