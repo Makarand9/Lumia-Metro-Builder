@@ -73,6 +73,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         val current = _settings.value
         val reset = AppSettings(
             geminiApiKey = current.geminiApiKey,
+            geminiModel = AppSettings.DEFAULT_GEMINI_MODEL,
             githubToken = current.githubToken,
             githubOwner = AppSettings.DEFAULT_GITHUB_OWNER,
             githubRepo = AppSettings.DEFAULT_GITHUB_REPO,
@@ -174,17 +175,19 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                 )
                 appendBuildLog("REPO", "Matched UWP namespace: $targetNamespace", LogLevel.SUCCESS)
 
-                // Step 1: Gemini 2.5 Flash UWP Code Generation
+                // Step 1: Gemini UWP Code Generation
+                val activeModel = currentSettings.geminiModel.trim()
+                    .ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
                 _buildState.update {
                     it.copy(
                         stage = PipelineStage.GENERATING_CODE,
-                        statusHeadline = "CALLING GEMINI 2.5 FLASH"
+                        statusHeadline = "CALLING ${activeModel.uppercase()}"
                     )
                 }
                 val hasHereKey = currentSettings.hereMapsApiKey.isNotBlank()
                 appendBuildLog(
                     "STEP 1/4",
-                    "Requesting MainPage.xaml & MainPage.xaml.cs from gemini-2.5-flash" +
+                    "Requesting MainPage.xaml & MainPage.xaml.cs from $activeModel" +
                         if (hasHereKey) " (HERE Maps key attached)…" else "…",
                     LogLevel.STEP
                 )
@@ -193,7 +196,8 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                     apiKey = currentSettings.geminiApiKey,
                     userPrompt = userPrompt,
                     targetNamespace = targetNamespace,
-                    hereMapsApiKey = currentSettings.hereMapsApiKey
+                    hereMapsApiKey = currentSettings.hereMapsApiKey,
+                    modelId = activeModel
                 )
 
                 _buildState.update { it.copy(generatedCode = generated) }

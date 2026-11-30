@@ -16,6 +16,10 @@ class SettingsRepository(context: Context) {
     fun loadSettings(): AppSettings {
         return AppSettings(
             geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: "",
+            geminiModel = prefs.getString(KEY_GEMINI_MODEL, AppSettings.DEFAULT_GEMINI_MODEL)
+                ?.trim()
+                ?.ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
+                ?: AppSettings.DEFAULT_GEMINI_MODEL,
             githubToken = prefs.getString(KEY_GITHUB_TOKEN, "") ?: "",
             githubOwner = prefs.getString(KEY_GITHUB_OWNER, AppSettings.DEFAULT_GITHUB_OWNER)
                 ?.ifBlank { AppSettings.DEFAULT_GITHUB_OWNER }
@@ -35,6 +39,10 @@ class SettingsRepository(context: Context) {
     fun saveSettings(settings: AppSettings) {
         prefs.edit()
             .putString(KEY_GEMINI_API_KEY, settings.geminiApiKey.trim())
+            .putString(
+                KEY_GEMINI_MODEL,
+                settings.geminiModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
+            )
             .putString(KEY_GITHUB_TOKEN, settings.githubToken.trim())
             .putString(
                 KEY_GITHUB_OWNER,
@@ -120,6 +128,7 @@ class SettingsRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "lumia_metro_builder_prefs"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"
+        private const val KEY_GEMINI_MODEL = "gemini_model"
         private const val KEY_GITHUB_TOKEN = "github_token"
         private const val KEY_GITHUB_OWNER = "github_owner"
         private const val KEY_GITHUB_REPO = "github_repo"

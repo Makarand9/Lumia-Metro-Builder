@@ -8,6 +8,7 @@ enum class MetroTab(val route: String) {
 
 data class AppSettings(
     val geminiApiKey: String = "",
+    val geminiModel: String = DEFAULT_GEMINI_MODEL,
     val githubToken: String = "",
     val githubOwner: String = DEFAULT_GITHUB_OWNER,
     val githubRepo: String = DEFAULT_GITHUB_REPO,
@@ -18,6 +19,7 @@ data class AppSettings(
 ) {
     val isBuildReady: Boolean
         get() = geminiApiKey.isNotBlank() &&
+            geminiModel.isNotBlank() &&
             githubToken.isNotBlank() &&
             githubOwner.isNotBlank() &&
             githubRepo.isNotBlank()
@@ -26,6 +28,12 @@ data class AppSettings(
         get() = devicePortalUrl.isNotBlank()
 
     companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+        val AVAILABLE_GEMINI_MODELS = listOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-2.5-pro"
+        )
         const val DEFAULT_GITHUB_OWNER = "Makarand9"
         const val DEFAULT_GITHUB_REPO = "Lumia-UWP-Builder"
         const val DEFAULT_PORTAL_URL = "http://192.168.43.15"

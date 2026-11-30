@@ -1,5 +1,6 @@
 package com.example.data
 
+import com.example.model.AppSettings
 import com.example.model.GeneratedUwpCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,11 +25,13 @@ class GeminiUwpService {
         apiKey: String,
         userPrompt: String,
         targetNamespace: String,
-        hereMapsApiKey: String
+        hereMapsApiKey: String,
+        modelId: String = AppSettings.DEFAULT_GEMINI_MODEL
     ): GeneratedUwpCode = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "Gemini API Key is missing. Configure it in Settings." }
         require(userPrompt.isNotBlank()) { "App description prompt cannot be empty." }
+        val sanitizedModel = sanitizeModelId(modelId)
 
         val systemInstruction = buildStrictSystemInstruction(targetNamespace)
         val composedUserPrompt = buildUserPrompt(userPrompt, targetNamespace, hereMapsApiKey)
@@ -87,8 +90,9 @@ class GeminiUwpService {
             )
         }
 
+        val endpoint = "$GEMINI_MODELS_BASE/$sanitizedModel:generateContent"
         val request = Request.Builder()
-            .url(GEMINI_ENDPOINT)
+            .url(endpoint)
             .addHeader("x-goog-api-key", cleanKey)
             .addHeader("Content-Type", "application/json")
             .post(requestPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -228,9 +232,18 @@ STRICT UWP 10.0.14393 COMPILER RULES (MANDATORY):
         }
     }
 
+    private fun sanitizeModelId(raw: String): String {
+        val stripped = raw.trim().removePrefix("models/").ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
+        require(MODEL_ID_REGEX.matches(stripped)) {
+            "Invalid Gemini model ID. Use letters, numbers, hyphens, dots, or underscores."
+        }
+        return stripped
+    }
+
     companion object {
-        private const val GEMINI_ENDPOINT =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        private const val GEMINI_MODELS_BASE =
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        private val MODEL_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

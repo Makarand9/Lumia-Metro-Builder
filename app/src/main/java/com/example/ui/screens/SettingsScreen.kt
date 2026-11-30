@@ -3,7 +3,9 @@ package com.example.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -33,8 +35,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.AppSettings
@@ -64,6 +68,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     var geminiApiKey by rememberSaveable(settings) { mutableStateOf(settings.geminiApiKey) }
+    var geminiModel by rememberSaveable(settings) { mutableStateOf(settings.geminiModel) }
     var githubToken by rememberSaveable(settings) { mutableStateOf(settings.githubToken) }
     var githubOwner by rememberSaveable(settings) { mutableStateOf(settings.githubOwner) }
     var githubRepo by rememberSaveable(settings) { mutableStateOf(settings.githubRepo) }
@@ -157,6 +162,49 @@ fun SettingsScreen(
                 monospace = true,
                 testTag = "gemini_api_key_input"
             )
+            Spacer(modifier = Modifier.height(14.dp))
+            MetroTextField(
+                label = stringResource(R.string.settings_gemini_model_label),
+                value = geminiModel,
+                onValueChange = { geminiModel = it },
+                placeholder = stringResource(R.string.settings_gemini_model_hint),
+                monospace = true,
+                testTag = "gemini_model_input"
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AppSettings.AVAILABLE_GEMINI_MODELS.forEach { presetModel ->
+                    val isSelected = geminiModel.trim().equals(presetModel, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(
+                                if (isSelected) MetroBlue else MetroSurface,
+                                RoundedCornerShape(0.dp)
+                            )
+                            .border(
+                                1.dp,
+                                if (isSelected) MetroBlue else MetroBorder,
+                                RoundedCornerShape(0.dp)
+                            )
+                            .testTag("model_preset_$presetModel")
+                            .clickable { geminiModel = presetModel }
+                            .padding(horizontal = 6.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = presetModel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) MetroWhite else MetroTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(14.dp))
             MetroTextField(
                 label = stringResource(R.string.settings_here_key_label),
@@ -256,6 +304,7 @@ fun SettingsScreen(
                     onSaveSettings(
                         AppSettings(
                             geminiApiKey = geminiApiKey,
+                            geminiModel = geminiModel,
                             githubToken = githubToken,
                             githubOwner = githubOwner,
                             githubRepo = githubRepo,

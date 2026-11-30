@@ -26,12 +26,14 @@ class ExampleRobolectricTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = SettingsRepository(context)
         val defaults = repo.loadSettings()
+        assertEquals("gemini-4-hydrogen", defaults.geminiModel)
         assertEquals("Makarand9", defaults.githubOwner)
         assertEquals("Lumia-UWP-Builder", defaults.githubRepo)
         assertEquals("http://192.168.43.15", defaults.devicePortalUrl)
 
         val updated = AppSettings(
             geminiApiKey = "test_gemini_key",
+            geminiModel = "gemini-4-neon",
             githubToken = "github_pat_test",
             githubOwner = "Makarand9",
             githubRepo = "Lumia-UWP-Builder",
@@ -43,6 +45,7 @@ class ExampleRobolectricTest {
         repo.saveSettings(updated)
         val reloaded = repo.loadSettings()
         assertEquals("test_gemini_key", reloaded.geminiApiKey)
+        assertEquals("gemini-4-neon", reloaded.geminiModel)
         assertEquals("github_pat_test", reloaded.githubToken)
         assertEquals("here_key", reloaded.hereMapsApiKey)
     }
