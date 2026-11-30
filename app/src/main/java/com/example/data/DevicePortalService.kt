@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.Credentials
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,6 +25,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.ProtocolException
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -34,7 +36,11 @@ class DevicePortalService(private val context: Context) {
     @Volatile
     private var cachedCsrfToken: String? = null
 
+    // Dedicated client with zero keep-alive pooling so Windows 10 Mobile 14393
+    // Device Portal never leaks a 204 body onto the next HTTP status line
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .retryOnConnectionFailure(true)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(180, TimeUnit.SECONDS)
@@ -190,53 +196,85 @@ class DevicePortalService(private val context: Context) {
         onUploadProgress(1f)
         onStatusLog("Upload accepted. Monitoring Lumia Package Manager installation state…")
 
-        // Poll /api/app/packagemanager/state until installation completes
+        // Poll /api/app/packagemanager/state for ~65 seconds until installation completes
         val stateUrl = "$baseUrl/api/app/packagemanager/state"
-        var lastMessage = ""
-        for (attempt in 1..60) {
+        var lastLoggedAttempt = -4
+        for (attempt in 1..44) {
             if (!isActive) throw IOException("Deployment cancelled.")
             delay(1_500L)
 
             val stateRequest = buildAuthorizedRequest(stateUrl, username, password).get().build()
-            client.newCall(stateRequest).execute().use { response ->
-                val bodyString = response.body?.string().orEmpty()
-                when (response.code) {
-                    200 -> {
-                        if (bodyString.isBlank()) {
-                            onStatusLog("Lumia Package Manager completed installation.")
-                            return@withContext
+            try {
+                client.newCall(stateRequest).execute().use { response ->
+                    val bodyString = response.body?.string().orEmpty()
+                    val isStillRunningBody = bodyString.contains("Installation is running", ignoreCase = true)
+
+                    when {
+                        response.code == 204 || isStillRunningBody -> {
+                            if (attempt == 1 || attempt - lastLoggedAttempt >= 4) {
+                                lastLoggedAttempt = attempt
+                                onStatusLog("Still installing — waiting… (check #$attempt)")
+                            }
                         }
-                        val json = runCatching { JSONObject(bodyString) }.getOrNull()
-                        if (json == null) {
-                            onStatusLog("Installation completed.")
-                            return@withContext
+                        response.code == 200 -> {
+                            if (bodyString.isBlank() ||
+                                bodyString.contains("Installation succeeded", ignoreCase = true)
+                            ) {
+                                onStatusLog("Installation succeeded on Lumia!")
+                                return@withContext
+                            }
+                            val json = runCatching { JSONObject(bodyString) }.getOrNull()
+                            if (json == null) {
+                                onStatusLog("Installation completed on Lumia.")
+                                return@withContext
+                            }
+                            val success = json.optBoolean("Success", false)
+                            val reason = json.optString("Reason", "")
+                            val codeText = json.optString("CodeText", "")
+                            val code = json.optInt("Code", 0)
+
+                            if (reason.contains("Installation is running", ignoreCase = true)) {
+                                if (attempt == 1 || attempt - lastLoggedAttempt >= 4) {
+                                    lastLoggedAttempt = attempt
+                                    onStatusLog("Still installing — waiting… (check #$attempt)")
+                                }
+                            } else if (success || reason.contains("Installation succeeded", ignoreCase = true)) {
+                                onStatusLog("Installed successfully on Lumia: ${reason.ifBlank { "Installation succeeded" }}")
+                                return@withContext
+                            } else {
+                                val codeLabel = when {
+                                    codeText.isNotBlank() -> codeText
+                                    code != 0 -> "0x${Integer.toHexString(code).uppercase()}"
+                                    else -> ""
+                                }
+                                val detail = listOf(codeLabel, reason)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" — ")
+                                throw IOException(
+                                    "Lumia installation failed: ${detail.ifBlank { bodyString.take(200) }}"
+                                )
+                            }
                         }
-                        val success = json.optBoolean("Success", false)
-                        val reason = json.optString("Reason", "")
-                        val codeHex = json.optString("CodeText", "")
-                        if (success) {
-                            onStatusLog("Installed successfully on Lumia: ${reason.ifBlank { "OK" }}")
-                            return@withContext
-                        } else {
-                            val detail = listOf(codeHex, reason).filter { it.isNotBlank() }.joinToString(" — ")
-                            throw IOException(
-                                "Lumia installation failed: ${detail.ifBlank { bodyString.take(200) }}"
-                            )
+                        else -> {
+                            throw IOException("Install state check HTTP ${response.code}: ${bodyString.take(180)}")
                         }
-                    }
-                    204 -> {
-                        if (lastMessage != "Installing…") {
-                            lastMessage = "Installing…"
-                            onStatusLog("Lumia is registering package (check #$attempt)…")
-                        }
-                    }
-                    else -> {
-                        throw IOException("Install state check HTTP ${response.code}: ${bodyString.take(180)}")
                     }
                 }
+            } catch (e: ProtocolException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("Installation is running", ignoreCase = true) ||
+                    msg.contains("Unexpected status line", ignoreCase = true)
+                ) {
+                    if (attempt == 1 || attempt - lastLoggedAttempt >= 4) {
+                        lastLoggedAttempt = attempt
+                        onStatusLog("Still installing — waiting… (check #$attempt)")
+                    }
+                    continue
+                }
+                throw e
             }
         }
-        throw IOException("Timed out waiting for Lumia Package Manager to finish.")
+        throw IOException("Timed out waiting (~65s) for Lumia Package Manager to finish.")
     }
 
     suspend fun launchApp(
@@ -333,7 +371,9 @@ class DevicePortalService(private val context: Context) {
         username: String,
         password: String
     ): Request.Builder {
-        val builder = Request.Builder().url(url)
+        val builder = Request.Builder()
+            .url(url)
+            .header("Connection", "close")
         if (username.isNotBlank() || password.isNotBlank()) {
             builder.addHeader("Authorization", Credentials.basic(username.trim(), password))
         }

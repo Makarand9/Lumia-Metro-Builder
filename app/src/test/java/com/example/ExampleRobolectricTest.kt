@@ -33,7 +33,7 @@ class ExampleRobolectricTest {
 
         val updated = AppSettings(
             geminiApiKey = "test_gemini_key",
-            geminiModel = "gemini-4-neon",
+            geminiModel = "gemini-3.8-flash",
             githubToken = "github_pat_test",
             githubOwner = "Makarand9",
             githubRepo = "Lumia-UWP-Builder",
@@ -45,7 +45,7 @@ class ExampleRobolectricTest {
         repo.saveSettings(updated)
         val reloaded = repo.loadSettings()
         assertEquals("test_gemini_key", reloaded.geminiApiKey)
-        assertEquals("gemini-4-neon", reloaded.geminiModel)
+        assertEquals("gemini-3.8-flash", reloaded.geminiModel)
         assertEquals("github_pat_test", reloaded.githubToken)
         assertEquals("here_key", reloaded.hereMapsApiKey)
     }

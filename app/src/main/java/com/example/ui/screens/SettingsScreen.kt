@@ -20,10 +20,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -49,10 +54,15 @@ import com.example.ui.components.MetroSectionHeader
 import com.example.ui.components.MetroTextField
 import com.example.ui.components.MetroTileSurface
 import com.example.ui.theme.MetroAmber
+import com.example.ui.theme.MetroBlack
 import com.example.ui.theme.MetroBlue
 import com.example.ui.theme.MetroBorder
+import com.example.ui.theme.MetroBorderStrong
 import com.example.ui.theme.MetroGreenBright
+import com.example.ui.theme.MetroMonoFamily
 import com.example.ui.theme.MetroSurface
+import com.example.ui.theme.MetroSurfaceElevated
+import com.example.ui.theme.MetroSurfaceSubtle
 import com.example.ui.theme.MetroTextMuted
 import com.example.ui.theme.MetroTextSecondary
 import com.example.ui.theme.MetroWhite
@@ -163,48 +173,10 @@ fun SettingsScreen(
                 testTag = "gemini_api_key_input"
             )
             Spacer(modifier = Modifier.height(14.dp))
-            MetroTextField(
-                label = stringResource(R.string.settings_gemini_model_label),
-                value = geminiModel,
-                onValueChange = { geminiModel = it },
-                placeholder = stringResource(R.string.settings_gemini_model_hint),
-                monospace = true,
-                testTag = "gemini_model_input"
+            GeminiModelDropdown(
+                selectedModel = geminiModel,
+                onSelectModel = { geminiModel = it }
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                AppSettings.AVAILABLE_GEMINI_MODELS.forEach { presetModel ->
-                    val isSelected = geminiModel.trim().equals(presetModel, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .background(
-                                if (isSelected) MetroBlue else MetroSurface,
-                                RoundedCornerShape(0.dp)
-                            )
-                            .border(
-                                1.dp,
-                                if (isSelected) MetroBlue else MetroBorder,
-                                RoundedCornerShape(0.dp)
-                            )
-                            .testTag("model_preset_$presetModel")
-                            .clickable { geminiModel = presetModel }
-                            .padding(horizontal = 6.dp, vertical = 12.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = presetModel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isSelected) MetroWhite else MetroTextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
             Spacer(modifier = Modifier.height(14.dp))
             MetroTextField(
                 label = stringResource(R.string.settings_here_key_label),
@@ -351,6 +323,127 @@ fun SettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun GeminiModelDropdown(
+    selectedModel: String,
+    onSelectModel: (String) -> Unit
+) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val displayModel = selectedModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = stringResource(R.string.settings_gemini_model_label),
+            style = MaterialTheme.typography.labelMedium,
+            color = MetroTextSecondary
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MetroSurfaceSubtle, RoundedCornerShape(0.dp))
+                    .border(
+                        width = 1.dp,
+                        color = if (expanded) MetroBlue else MetroBorderStrong,
+                        shape = RoundedCornerShape(0.dp)
+                    )
+                    .testTag("gemini_model_dropdown")
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = displayModel,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MetroMonoFamily),
+                        color = MetroWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (displayModel.equals(AppSettings.DEFAULT_GEMINI_MODEL, ignoreCase = true)) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "DEFAULT",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MetroBlue
+                        )
+                    }
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = stringResource(R.string.settings_gemini_model_label),
+                    tint = if (expanded) MetroBlue else MetroTextSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                shape = RoundedCornerShape(0.dp),
+                containerColor = MetroSurfaceElevated,
+                modifier = Modifier
+                    .fillMaxWidth(0.84f)
+                    .border(1.dp, MetroBlue, RoundedCornerShape(0.dp))
+            ) {
+                AppSettings.AVAILABLE_GEMINI_MODELS.forEach { modelOption ->
+                    val isCurrent = displayModel.equals(modelOption, ignoreCase = true)
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = modelOption,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MetroMonoFamily),
+                                    color = if (isCurrent) MetroWhite else MetroTextSecondary
+                                )
+                                if (modelOption == AppSettings.DEFAULT_GEMINI_MODEL) {
+                                    Text(
+                                        text = "DEFAULT",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MetroBlue
+                                    )
+                                }
+                            }
+                        },
+                        trailingIcon = if (isCurrent) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    tint = MetroBlue,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        } else null,
+                        onClick = {
+                            onSelectModel(modelOption)
+                            expanded = false
+                        },
+                        modifier = Modifier
+                            .background(if (isCurrent) MetroBlack else MetroSurfaceElevated)
+                            .testTag("gemini_model_option_$modelOption")
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = stringResource(R.string.settings_gemini_fallback_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MetroTextMuted
+        )
     }
 }
 

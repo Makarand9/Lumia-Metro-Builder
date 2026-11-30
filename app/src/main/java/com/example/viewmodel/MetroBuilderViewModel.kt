@@ -197,13 +197,24 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                     userPrompt = userPrompt,
                     targetNamespace = targetNamespace,
                     hereMapsApiKey = currentSettings.hereMapsApiKey,
-                    modelId = activeModel
+                    modelId = activeModel,
+                    onModelFallback = { failedModel, httpCode, reason, nextModel ->
+                        val causeLabel = if (httpCode == 503) "high demand" else "rate limit"
+                        appendBuildLog(
+                            "FALLBACK",
+                            "$failedModel returned HTTP $httpCode ($causeLabel: ${reason.take(90)}). Retrying with $nextModel…",
+                            LogLevel.WARNING
+                        )
+                        _buildState.update {
+                            it.copy(statusHeadline = "RETRYING ${nextModel.uppercase()}")
+                        }
+                    }
                 )
 
                 _buildState.update { it.copy(generatedCode = generated) }
                 appendBuildLog(
                     "GEMINI",
-                    "Generated MainPage.xaml (${generated.mainPageXaml.length} chars) & MainPage.xaml.cs (${generated.mainPageXamlCs.length} chars).",
+                    "Generated via ${generated.modelUsed}: MainPage.xaml (${generated.mainPageXaml.length} chars) & MainPage.xaml.cs (${generated.mainPageXamlCs.length} chars).",
                     LogLevel.SUCCESS
                 )
 

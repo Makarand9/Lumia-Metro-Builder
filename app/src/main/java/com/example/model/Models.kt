@@ -31,8 +31,9 @@ data class AppSettings(
         const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
         val AVAILABLE_GEMINI_MODELS = listOf(
             "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "gemini-2.5-pro"
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite"
         )
         const val DEFAULT_GITHUB_OWNER = "Makarand9"
         const val DEFAULT_GITHUB_REPO = "Lumia-UWP-Builder"
@@ -72,6 +73,7 @@ data class GeneratedUwpCode(
     val mainPageXamlCs: String,
     val namespaceUsed: String,
     val promptSummary: String,
+    val modelUsed: String = AppSettings.DEFAULT_GEMINI_MODEL,
     val generatedAtMillis: Long = System.currentTimeMillis()
 )
 

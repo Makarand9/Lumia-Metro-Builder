@@ -3,6 +3,7 @@ package com.example.data
 import com.example.model.AppSettings
 import com.example.model.GeneratedUwpCode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,12 +27,14 @@ class GeminiUwpService {
         userPrompt: String,
         targetNamespace: String,
         hereMapsApiKey: String,
-        modelId: String = AppSettings.DEFAULT_GEMINI_MODEL
+        modelId: String = AppSettings.DEFAULT_GEMINI_MODEL,
+        onModelFallback: (failedModel: String, httpCode: Int, reason: String, nextModel: String) -> Unit = { _, _, _, _ -> }
     ): GeneratedUwpCode = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "Gemini API Key is missing. Configure it in Settings." }
         require(userPrompt.isNotBlank()) { "App description prompt cannot be empty." }
         val sanitizedModel = sanitizeModelId(modelId)
+        val fallbackChain = buildFallbackChain(sanitizedModel)
 
         val systemInstruction = buildStrictSystemInstruction(targetNamespace)
         val composedUserPrompt = buildUserPrompt(userPrompt, targetNamespace, hereMapsApiKey)
@@ -90,56 +93,93 @@ class GeminiUwpService {
             )
         }
 
-        val endpoint = "$GEMINI_MODELS_BASE/$sanitizedModel:generateContent"
-        val request = Request.Builder()
-            .url(endpoint)
-            .addHeader("x-goog-api-key", cleanKey)
-            .addHeader("Content-Type", "application/json")
-            .post(requestPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        val payloadString = requestPayload.toString()
+        var lastRetryableError: IOException? = null
 
-        client.newCall(request).execute().use { response ->
-            val bodyString = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val apiError = parseApiError(bodyString)
-                throw IOException("Gemini API HTTP ${response.code}: $apiError")
-            }
+        for (index in fallbackChain.indices) {
+            val currentModel = fallbackChain[index]
+            val endpoint = "$GEMINI_MODELS_BASE/$currentModel:generateContent"
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-goog-api-key", cleanKey)
+                .addHeader("Content-Type", "application/json")
+                .post(payloadString.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-            val root = JSONObject(bodyString)
-            val candidates = root.optJSONArray("candidates")
-                ?: throw IOException("Gemini returned no candidates.")
-            if (candidates.length() == 0) {
-                throw IOException("Gemini returned an empty candidates list.")
-            }
-
-            val content = candidates.getJSONObject(0).optJSONObject("content")
-                ?: throw IOException("Gemini candidate missing content block.")
-            val parts = content.optJSONArray("parts")
-                ?: throw IOException("Gemini candidate missing text parts.")
-
-            val combinedText = buildString {
-                for (i in 0 until parts.length()) {
-                    val partText = parts.getJSONObject(i).optString("text", "")
-                    if (partText.isNotEmpty()) append(partText)
+            val result = client.newCall(request).execute().use { response ->
+                val bodyString = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val apiError = parseApiError(bodyString)
+                    if (response.code == 503 || response.code == 429) {
+                        val nextModel = fallbackChain.getOrNull(index + 1)
+                        lastRetryableError = IOException(
+                            "Gemini API HTTP ${response.code} on $currentModel: $apiError"
+                        )
+                        if (nextModel != null) {
+                            onModelFallback(currentModel, response.code, apiError, nextModel)
+                            return@use null
+                        }
+                        throw IOException(
+                            "All Gemini fallback models returned 503/429 (last: $currentModel HTTP ${response.code}: $apiError)"
+                        )
+                    }
+                    throw IOException("Gemini API HTTP ${response.code} ($currentModel): $apiError")
                 }
-            }.trim()
 
-            val codeJson = extractJsonObject(combinedText)
-            val xaml = codeJson.optString("MainPage.xaml", "").trim()
-            val codeBehind = codeJson.optString("MainPage.xaml.cs", "").trim()
+                val root = JSONObject(bodyString)
+                val candidates = root.optJSONArray("candidates")
+                    ?: throw IOException("Gemini ($currentModel) returned no candidates.")
+                if (candidates.length() == 0) {
+                    throw IOException("Gemini ($currentModel) returned an empty candidates list.")
+                }
 
-            if (xaml.isEmpty() || codeBehind.isEmpty()) {
-                throw IOException(
-                    "Gemini JSON response missing non-empty \"MainPage.xaml\" or \"MainPage.xaml.cs\" keys."
+                val content = candidates.getJSONObject(0).optJSONObject("content")
+                    ?: throw IOException("Gemini ($currentModel) candidate missing content block.")
+                val parts = content.optJSONArray("parts")
+                    ?: throw IOException("Gemini ($currentModel) candidate missing text parts.")
+
+                val combinedText = buildString {
+                    for (i in 0 until parts.length()) {
+                        val partText = parts.getJSONObject(i).optString("text", "")
+                        if (partText.isNotEmpty()) append(partText)
+                    }
+                }.trim()
+
+                val codeJson = extractJsonObject(combinedText)
+                val xaml = codeJson.optString("MainPage.xaml", "").trim()
+                val codeBehind = codeJson.optString("MainPage.xaml.cs", "").trim()
+
+                if (xaml.isEmpty() || codeBehind.isEmpty()) {
+                    throw IOException(
+                        "Gemini ($currentModel) JSON response missing non-empty \"MainPage.xaml\" or \"MainPage.xaml.cs\" keys."
+                    )
+                }
+
+                GeneratedUwpCode(
+                    mainPageXaml = xaml,
+                    mainPageXamlCs = codeBehind,
+                    namespaceUsed = targetNamespace,
+                    promptSummary = userPrompt.trim().take(120),
+                    modelUsed = currentModel
                 )
             }
 
-            GeneratedUwpCode(
-                mainPageXaml = xaml,
-                mainPageXamlCs = codeBehind,
-                namespaceUsed = targetNamespace,
-                promptSummary = userPrompt.trim().take(120)
-            )
+            if (result != null) {
+                return@withContext result
+            }
+            delay(750L)
+        }
+
+        throw lastRetryableError ?: IOException("Gemini code generation failed across all fallback models.")
+    }
+
+    private fun buildFallbackChain(selectedModel: String): List<String> {
+        val ordered = AppSettings.AVAILABLE_GEMINI_MODELS
+        val matchIdx = ordered.indexOfFirst { it.equals(selectedModel, ignoreCase = true) }
+        return if (matchIdx >= 0) {
+            ordered.subList(matchIdx, ordered.size)
+        } else {
+            listOf(selectedModel) + ordered
         }
     }
 
