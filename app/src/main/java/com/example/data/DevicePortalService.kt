@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
-import com.example.model.BuiltPackage
+import com.example.model.DeployFileRef
 import com.example.model.DevicePortalInfo
 import com.example.model.InstalledAppInfo
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +30,14 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
+
+data class ImportedDeployBundle(
+    val mainPackage: DeployFileRef?,
+    val certificate: DeployFileRef?,
+    val dependencies: List<DeployFileRef>,
+    val sourceLabel: String
+)
 
 class DevicePortalService(private val context: Context) {
 
@@ -119,18 +127,24 @@ class DevicePortalService(private val context: Context) {
         }
     }
 
-    suspend fun installPackage(
+    /**
+     * Uploads Main .appx, optional .cer, and all selected Dependency .appx files together in one
+     * multipart/form-data POST to /api/app/packagemanager/package?package=<mainAppxFilename>.
+     */
+    suspend fun installPackageBundle(
         portalUrl: String,
         username: String,
         password: String,
-        pkg: BuiltPackage,
+        mainPackage: DeployFileRef,
+        certificate: DeployFileRef?,
+        dependencies: List<DeployFileRef>,
         onUploadProgress: (Float) -> Unit,
         onStatusLog: (String) -> Unit
     ) = withContext(Dispatchers.IO) {
         val baseUrl = normalizeAndValidateUrl(portalUrl)
-        val appxFile = File(pkg.filePath)
+        val appxFile = File(mainPackage.filePath)
         if (!appxFile.exists() || !appxFile.isFile) {
-            throw IOException("Package file not found on device: ${pkg.fileName}")
+            throw IOException("Main package file not found on device: ${mainPackage.fileName}")
         }
 
         // Prime CSRF token if not yet fetched
@@ -138,44 +152,67 @@ class DevicePortalService(private val context: Context) {
             runCatching { testConnection(baseUrl, username, password) }
         }
 
-        val encodedFileName = URLEncoder.encode(appxFile.name, "UTF-8").replace("+", "%20")
-        val uploadUrl = "$baseUrl/api/app/packagemanager/package?package=$encodedFileName"
+        val validDeps = dependencies.mapNotNull { dep ->
+            val f = File(dep.filePath)
+            if (f.exists() && f.isFile) dep.fileName to f else null
+        }
+        val validCert = certificate?.let { cert ->
+            val f = File(cert.filePath)
+            if (f.exists() && f.isFile) cert.fileName to f else null
+        }
+
+        val totalUploadBytes = appxFile.length() +
+            validDeps.sumOf { it.second.length() } +
+            (validCert?.second?.length() ?: 0L)
+        val safeTotalBytes = totalUploadBytes.coerceAtLeast(1L)
+        var cumulativeBytesSent = 0L
+
+        val encodedMainName = URLEncoder.encode(mainPackage.fileName, "UTF-8").replace("+", "%20")
+        val uploadUrl = "$baseUrl/api/app/packagemanager/package?package=$encodedMainName"
 
         val multipartBuilder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
-                appxFile.name,
-                appxFile.name,
+                mainPackage.fileName,
+                mainPackage.fileName,
                 ProgressFileRequestBody(
                     file = appxFile,
-                    contentType = OCTET_STREAM,
-                    onProgress = onUploadProgress
-                )
+                    contentType = OCTET_STREAM
+                ) { chunkBytes ->
+                    cumulativeBytesSent += chunkBytes
+                    onUploadProgress((cumulativeBytesSent.toFloat() / safeTotalBytes.toFloat()).coerceIn(0f, 1f))
+                }
             )
 
-        pkg.dependencyPaths.forEach { depPath ->
-            val depFile = File(depPath)
-            if (depFile.exists() && depFile.isFile) {
-                multipartBuilder.addFormDataPart(
-                    depFile.name,
-                    depFile.name,
-                    ProgressFileRequestBody(depFile, OCTET_STREAM) {}
-                )
-            }
+        validDeps.forEach { (depName, depFile) ->
+            multipartBuilder.addFormDataPart(
+                depName,
+                depName,
+                ProgressFileRequestBody(depFile, OCTET_STREAM) { chunkBytes ->
+                    cumulativeBytesSent += chunkBytes
+                    onUploadProgress((cumulativeBytesSent.toFloat() / safeTotalBytes.toFloat()).coerceIn(0f, 1f))
+                }
+            )
         }
 
-        pkg.certificatePath?.let { certPath ->
-            val certFile = File(certPath)
-            if (certFile.exists() && certFile.isFile) {
-                multipartBuilder.addFormDataPart(
-                    certFile.name,
-                    certFile.name,
-                    ProgressFileRequestBody(certFile, OCTET_STREAM) {}
-                )
-            }
+        validCert?.let { (certName, certFile) ->
+            multipartBuilder.addFormDataPart(
+                certName,
+                certName,
+                ProgressFileRequestBody(certFile, OCTET_STREAM) { chunkBytes ->
+                    cumulativeBytesSent += chunkBytes
+                    onUploadProgress((cumulativeBytesSent.toFloat() / safeTotalBytes.toFloat()).coerceIn(0f, 1f))
+                }
+            )
         }
 
-        onStatusLog("Uploading ${appxFile.name} (${formatBytes(appxFile.length())}) to $baseUrl…")
+        val partsSummary = buildList {
+            add(mainPackage.fileName)
+            if (validCert != null) add("1 cert")
+            if (validDeps.isNotEmpty()) add("${validDeps.size} dep(s)")
+        }.joinToString(" + ")
+
+        onStatusLog("Uploading $partsSummary (${formatBytes(totalUploadBytes)}) to $baseUrl…")
 
         val postBuilder = buildAuthorizedRequest(uploadUrl, username, password)
             .post(multipartBuilder.build())
@@ -301,41 +338,165 @@ class DevicePortalService(private val context: Context) {
         }
     }
 
-    suspend fun importLocalPackage(uri: Uri): BuiltPackage = withContext(Dispatchers.IO) {
-        val rawName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.appx"
-        val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .let {
-                if (it.endsWith(".appx", true) ||
-                    it.endsWith(".appxbundle", true) ||
-                    it.endsWith(".msix", true)
-                ) it else "$it.appx"
-            }
-
-        val importsDir = File(context.filesDir, "imports").apply { mkdirs() }
-        val canonicalImports = importsDir.canonicalFile
-        val destFile = File(canonicalImports, "${System.currentTimeMillis()}_$safeName").canonicalFile
-        if (!destFile.path.startsWith(canonicalImports.path + File.separator)) {
-            throw IOException("Invalid import destination path.")
+    /**
+     * Imports a single file (.appx, .appxbundle, .cer) into cacheDir for an individual Deploy slot.
+     */
+    suspend fun importSingleSlotFile(uri: Uri, fallbackExt: String): DeployFileRef = withContext(Dispatchers.IO) {
+        val rawName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}$fallbackExt"
+        val safeName = sanitizeFileName(rawName, fallbackExt)
+        val destDir = File(context.cacheDir, "deploy_slots").apply { mkdirs() }
+        val canonicalDir = destDir.canonicalFile
+        val destFile = File(canonicalDir, "${System.currentTimeMillis()}_$safeName").canonicalFile
+        if (!destFile.path.startsWith(canonicalDir.path + File.separator)) {
+            throw IOException("Invalid destination path.")
         }
 
         val inputStream = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Unable to read selected .appx file.")
+            ?: throw IOException("Unable to read selected file.")
         inputStream.use { input ->
             FileOutputStream(destFile).use { output ->
                 input.copyTo(output)
             }
         }
 
-        BuiltPackage(
-            id = "import_${destFile.name}",
+        DeployFileRef(
             fileName = safeName,
             filePath = destFile.absolutePath,
-            sizeBytes = destFile.length(),
-            createdAtMillis = System.currentTimeMillis(),
-            runId = null,
-            promptExcerpt = "Imported local package",
-            isImported = true
+            sizeBytes = destFile.length()
         )
+    }
+
+    /**
+     * Imports either a GitHub Actions artifact .zip (auto-extracting into cacheDir and auto-filling
+     * Main .appx, .cer, and every .appx inside Dependencies/arm/ or Dependencies/) OR a single .appx/.cer file.
+     */
+    suspend fun importLocalZipOrAppx(uri: Uri): ImportedDeployBundle = withContext(Dispatchers.IO) {
+        val rawName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.appx"
+        val lowerName = rawName.lowercase()
+
+        if (lowerName.endsWith(".zip")) {
+            val extractRoot = File(context.cacheDir, "imported_zips/zip_${System.currentTimeMillis()}").apply { mkdirs() }
+            val tempZip = File(extractRoot, "bundle.zip")
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Unable to open selected .zip file.")
+            inputStream.use { input ->
+                FileOutputStream(tempZip).use { output ->
+                    input.copyTo(output)
+                }
+            }
+
+            val extracted = extractZipSafely(tempZip, extractRoot)
+            tempZip.delete()
+
+            val appxFiles = extracted.filter { f ->
+                val n = f.name.lowercase()
+                n.endsWith(".appx") || n.endsWith(".appxbundle") || n.endsWith(".msix") || n.endsWith(".msixbundle")
+            }
+
+            val mainFile = appxFiles
+                .filterNot { it.path.contains("dependencies", ignoreCase = true) }
+                .sortedWith(
+                    compareByDescending<File> { it.name.endsWith(".appxbundle", ignoreCase = true) }
+                        .thenByDescending { it.length() }
+                )
+                .firstOrNull()
+                ?: appxFiles.maxByOrNull { it.length() }
+
+            val armDeps = appxFiles.filter { f ->
+                f.canonicalPath != mainFile?.canonicalPath &&
+                    (f.path.contains("dependencies/arm/", ignoreCase = true) ||
+                        f.path.contains("dependencies\\arm\\", ignoreCase = true))
+            }
+            val depFiles = if (armDeps.isNotEmpty()) {
+                armDeps
+            } else {
+                appxFiles.filter { f ->
+                    f.canonicalPath != mainFile?.canonicalPath &&
+                        f.path.contains("dependencies", ignoreCase = true)
+                }
+            }
+
+            val certFile = extracted.firstOrNull { it.name.endsWith(".cer", ignoreCase = true) }
+
+            return@withContext ImportedDeployBundle(
+                mainPackage = mainFile?.toDeployRef(),
+                certificate = certFile?.toDeployRef(),
+                dependencies = depFiles.map { it.toDeployRef() },
+                sourceLabel = rawName
+            )
+        }
+
+        if (lowerName.endsWith(".cer")) {
+            val certRef = importSingleSlotFile(uri, ".cer")
+            return@withContext ImportedDeployBundle(
+                mainPackage = null,
+                certificate = certRef,
+                dependencies = emptyList(),
+                sourceLabel = rawName
+            )
+        }
+
+        val mainRef = importSingleSlotFile(uri, ".appx")
+        ImportedDeployBundle(
+            mainPackage = mainRef,
+            certificate = null,
+            dependencies = emptyList(),
+            sourceLabel = rawName
+        )
+    }
+
+    private fun File.toDeployRef(): DeployFileRef {
+        return DeployFileRef(
+            fileName = name,
+            filePath = absolutePath,
+            sizeBytes = length()
+        )
+    }
+
+    private fun extractZipSafely(zipFile: File, targetDir: File): List<File> {
+        val extracted = mutableListOf<File>()
+        val canonicalTargetDir = targetDir.canonicalFile
+        val canonicalPrefix = canonicalTargetDir.path + File.separator
+
+        ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+            var entry = zis.nextEntry
+            var totalBytes = 0L
+            while (entry != null) {
+                val outFile = File(canonicalTargetDir, entry.name).canonicalFile
+                if (!outFile.path.startsWith(canonicalPrefix)) {
+                    throw IOException("Blocked unsafe ZIP entry path: ${entry.name}")
+                }
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    FileOutputStream(outFile).use { fos ->
+                        val buffer = ByteArray(8192)
+                        var len: Int
+                        while (zis.read(buffer).also { len = it } != -1) {
+                            totalBytes += len
+                            if (totalBytes > MAX_EXTRACT_BYTES) {
+                                throw IOException("ZIP archive exceeds safe extraction limit.")
+                            }
+                            fos.write(buffer, 0, len)
+                        }
+                    }
+                    extracted.add(outFile)
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return extracted
+    }
+
+    private fun sanitizeFileName(raw: String, fallbackExt: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val hasKnownExt = cleaned.endsWith(".appx", true) ||
+            cleaned.endsWith(".appxbundle", true) ||
+            cleaned.endsWith(".msix", true) ||
+            cleaned.endsWith(".cer", true)
+        return if (hasKnownExt) cleaned else "$cleaned$fallbackExt"
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -395,21 +556,18 @@ class DevicePortalService(private val context: Context) {
     private class ProgressFileRequestBody(
         private val file: File,
         private val contentType: MediaType,
-        private val onProgress: (Float) -> Unit
+        private val onBytesWritten: (Long) -> Unit
     ) : RequestBody() {
         override fun contentType(): MediaType = contentType
         override fun contentLength(): Long = file.length()
 
         override fun writeTo(sink: BufferedSink) {
-            val total = file.length().coerceAtLeast(1L)
             file.source().use { source ->
-                var uploaded = 0L
                 val buffer = okio.Buffer()
                 var read: Long
                 while (source.read(buffer, 8192L).also { read = it } != -1L) {
                     sink.write(buffer, read)
-                    uploaded += read
-                    onProgress((uploaded.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                    onBytesWritten(read)
                 }
             }
         }
@@ -417,6 +575,7 @@ class DevicePortalService(private val context: Context) {
 
     companion object {
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
+        private const val MAX_EXTRACT_BYTES = 250L * 1024L * 1024L
 
         fun formatBytes(bytes: Long): String {
             return when {

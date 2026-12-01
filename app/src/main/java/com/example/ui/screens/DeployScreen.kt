@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,15 +24,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.CheckBox
-import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,8 +43,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,6 +59,7 @@ import com.example.R
 import com.example.data.DevicePortalService
 import com.example.model.AppSettings
 import com.example.model.BuiltPackage
+import com.example.model.DeployFileRef
 import com.example.model.DeployStage
 import com.example.model.DeployUiState
 import com.example.ui.components.MetroOutlineButton
@@ -61,15 +71,26 @@ import com.example.ui.components.MetroTileSurface
 import com.example.ui.theme.MetroAmber
 import com.example.ui.theme.MetroBlue
 import com.example.ui.theme.MetroBorder
+import com.example.ui.theme.MetroBorderStrong
 import com.example.ui.theme.MetroCyan
 import com.example.ui.theme.MetroGreenBright
+import com.example.ui.theme.MetroMonoFamily
 import com.example.ui.theme.MetroRed
 import com.example.ui.theme.MetroRedDark
 import com.example.ui.theme.MetroSurface
 import com.example.ui.theme.MetroSurfaceElevated
+import com.example.ui.theme.MetroSurfaceSubtle
+import com.example.ui.theme.MetroTeal
 import com.example.ui.theme.MetroTextMuted
 import com.example.ui.theme.MetroTextSecondary
 import com.example.ui.theme.MetroWhite
+
+private sealed class ActiveSlotPickerTarget {
+    data object ZipOrAppxImport : ActiveSlotPickerTarget()
+    data object MainPackage : ActiveSlotPickerTarget()
+    data object Certificate : ActiveSlotPickerTarget()
+    data class Dependency(val slotId: Long) : ActiveSlotPickerTarget()
+}
 
 @Composable
 fun DeployScreen(
@@ -77,21 +98,42 @@ fun DeployScreen(
     settings: AppSettings,
     onTestConnection: () -> Unit,
     onRefreshApps: () -> Unit,
-    onSelectPackage: (String) -> Unit,
-    onDeletePackage: (BuiltPackage) -> Unit,
-    onImportLocalPackage: (Uri) -> Unit,
-    onInstallSelected: () -> Unit,
+    onImportLocalZipOrAppx: (Uri) -> Unit,
+    onPickMainPackage: (Uri) -> Unit,
+    onClearMainPackage: () -> Unit,
+    onPickCertificate: (Uri) -> Unit,
+    onClearCertificate: () -> Unit,
+    onPickDependency: (slotId: Long, Uri) -> Unit,
+    onAddDependencySlot: () -> Unit,
+    onRemoveDependencySlot: (slotId: Long) -> Unit,
+    onLoadRecentBuild: (BuiltPackage) -> Unit,
+    onDeleteRecentBuild: (BuiltPackage) -> Unit,
+    onInstallActiveSlots: () -> Unit,
     onLaunchApp: (name: String, packageRelativeId: String) -> Unit,
     onClearLogs: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Zero-permission Storage Access Framework picker for local .appx / .appxbundle files
-    val filePickerLauncher = rememberLauncherForActivityResult(
+    var activePickerTarget by remember { mutableStateOf<ActiveSlotPickerTarget?>(null) }
+
+    // Zero-permission Storage Access Framework picker for .zip, .appx, .appxbundle, and .cer files
+    val safPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            onImportLocalPackage(uri)
+        val target = activePickerTarget
+        activePickerTarget = null
+        if (uri != null && target != null) {
+            when (target) {
+                ActiveSlotPickerTarget.ZipOrAppxImport -> onImportLocalZipOrAppx(uri)
+                ActiveSlotPickerTarget.MainPackage -> onPickMainPackage(uri)
+                ActiveSlotPickerTarget.Certificate -> onPickCertificate(uri)
+                is ActiveSlotPickerTarget.Dependency -> onPickDependency(target.slotId, uri)
+            }
         }
+    }
+
+    fun launchPicker(target: ActiveSlotPickerTarget) {
+        activePickerTarget = target
+        safPickerLauncher.launch(arrayOf("*/*"))
     }
 
     val headerBadgeColor = when {
@@ -101,6 +143,8 @@ fun DeployScreen(
         deployState.isConnected -> MetroGreenBright
         else -> MetroBlue
     }
+
+    val populatedDepCount = deployState.dependencySlots.count { it.file != null }
 
     Column(
         modifier = modifier
@@ -116,7 +160,7 @@ fun DeployScreen(
             statusBadgeColor = headerBadgeColor
         )
 
-        // Lumia Device Portal Target Tile
+        // Target Lumia Device Portal Tile
         MetroSectionHeader(title = stringResource(R.string.deploy_portal_header))
 
         MetroTileSurface(
@@ -201,81 +245,114 @@ fun DeployScreen(
             }
         }
 
-        // .APPX Package Queue
+        // Auto-extract Local .ZIP / .APPX Import Button
+        MetroOutlineButton(
+            text = stringResource(R.string.deploy_import_zip_appx),
+            icon = Icons.Filled.FolderZip,
+            enabled = !deployState.isBusy,
+            borderColor = MetroTeal,
+            contentColor = MetroTeal,
+            onClick = { launchPicker(ActiveSlotPickerTarget.ZipOrAppxImport) },
+            modifier = Modifier.fillMaxWidth(),
+            testTag = "import_zip_appx_button"
+        )
+
+        // Explicit Deployment Package Slots
         MetroSectionHeader(
-            title = stringResource(R.string.deploy_packages_header),
+            title = stringResource(R.string.deploy_slots_header),
             trailing = {
                 Text(
-                    text = "${deployState.packages.size} READY",
+                    text = "${if (deployState.mainPackage != null) 1 else 0} APP • $populatedDepCount DEP",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MetroTextMuted
+                    color = MetroTeal
                 )
             }
         )
 
-        MetroOutlineButton(
-            text = stringResource(R.string.deploy_import_local),
-            icon = Icons.Filled.FolderOpen,
+        // Slot 1: Main App Package (.appx / .appxbundle)
+        DeploySlotRow(
+            label = stringResource(R.string.deploy_main_slot_label),
+            file = deployState.mainPackage,
+            icon = Icons.Filled.InstallMobile,
+            accentColor = MetroBlue,
             enabled = !deployState.isBusy,
-            onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
-            modifier = Modifier.fillMaxWidth(),
-            testTag = "import_appx_button"
+            showRemoveButton = deployState.mainPackage != null,
+            onPick = { launchPicker(ActiveSlotPickerTarget.MainPackage) },
+            onRemove = onClearMainPackage,
+            pickTestTag = "pick_main_appx_button",
+            removeTestTag = "clear_main_appx_button"
         )
 
-        if (deployState.packages.isEmpty()) {
-            MetroTileSurface(
-                borderColor = MetroBorder,
-                contentPadding = PaddingValues(18.dp)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.InstallMobile,
-                        contentDescription = null,
-                        tint = MetroTextMuted,
-                        modifier = Modifier.size(32.dp)
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = stringResource(R.string.deploy_no_packages_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MetroTextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.deploy_no_packages_hint),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MetroTextMuted
-                    )
-                }
+        // Slot 2: Certificate (Optional .cer)
+        DeploySlotRow(
+            label = stringResource(R.string.deploy_cert_slot_label),
+            file = deployState.certificate,
+            icon = Icons.Filled.VerifiedUser,
+            accentColor = MetroTeal,
+            enabled = !deployState.isBusy,
+            showRemoveButton = deployState.certificate != null,
+            onPick = { launchPicker(ActiveSlotPickerTarget.Certificate) },
+            onRemove = onClearCertificate,
+            pickTestTag = "pick_cert_button",
+            removeTestTag = "clear_cert_button"
+        )
+
+        // Slot 3+: Dynamic Dependencies (.appx)
+        MetroSectionHeader(
+            title = "${stringResource(R.string.deploy_deps_header)} (${deployState.dependencySlots.size})",
+            trailing = {
+                Text(
+                    text = stringResource(R.string.deploy_add_dependency),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MetroBlue,
+                    modifier = Modifier
+                        .border(1.dp, MetroBlue)
+                        .testTag("add_dependency_slot_button")
+                        .clickable(enabled = !deployState.isBusy, onClick = onAddDependencySlot)
+                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                )
             }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                deployState.packages.forEach { pkg ->
-                    val isSelected = pkg.id == deployState.selectedPackage?.id
-                    PackageSelectionTile(
-                        pkg = pkg,
-                        selected = isSelected,
-                        enabled = !deployState.isBusy,
-                        onSelect = { onSelectPackage(pkg.id) },
-                        onDelete = { onDeletePackage(pkg) }
-                    )
-                }
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            deployState.dependencySlots.forEachIndexed { index, slot ->
+                DeploySlotRow(
+                    label = "DEPENDENCY #${index + 1} (.APPX)",
+                    file = slot.file,
+                    icon = Icons.Filled.UploadFile,
+                    accentColor = MetroBorderStrong,
+                    enabled = !deployState.isBusy,
+                    showRemoveButton = true,
+                    onPick = { launchPicker(ActiveSlotPickerTarget.Dependency(slot.id)) },
+                    onRemove = { onRemoveDependencySlot(slot.id) },
+                    pickTestTag = "pick_dep_button_$index",
+                    removeTestTag = "remove_dep_button_$index"
+                )
             }
+
+            MetroOutlineButton(
+                text = stringResource(R.string.deploy_add_dependency),
+                icon = Icons.Filled.Add,
+                enabled = !deployState.isBusy,
+                onClick = onAddDependencySlot,
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "add_dependency_full_button"
+            )
         }
 
         // Primary Install Action + Streaming Progress
+        val uploadCount = 1 + populatedDepCount + (if (deployState.certificate != null) 1 else 0)
         MetroPrimaryButton(
             text = if (deployState.isBusy && (deployState.stage == DeployStage.UPLOADING || deployState.stage == DeployStage.INSTALLING)) {
                 stringResource(R.string.deploy_installing)
+            } else if (deployState.mainPackage != null && uploadCount > 1) {
+                "${stringResource(R.string.deploy_install_button)} ($uploadCount FILES)"
             } else {
                 stringResource(R.string.deploy_install_button)
             },
             icon = Icons.Filled.InstallMobile,
-            enabled = !deployState.isBusy && deployState.selectedPackage != null,
-            onClick = onInstallSelected,
+            enabled = !deployState.isBusy && deployState.mainPackage != null,
+            onClick = onInstallActiveSlots,
             modifier = Modifier.fillMaxWidth(),
             testTag = "install_lumia_button"
         )
@@ -291,9 +368,9 @@ fun DeployScreen(
                 val pct = (deployState.uploadProgress * 100).toInt()
                 Text(
                     text = if (deployState.stage == DeployStage.UPLOADING) {
-                        "UPLOADING .APPX OVER WI-FI ($pct%)"
+                        "UPLOADING MULTIPART BUNDLE OVER WI-FI ($pct%)"
                     } else {
-                        "REGISTERING PACKAGE ON LUMIA…"
+                        "STILL INSTALLING — MONITORING LUMIA PACKAGE MANAGER…"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MetroBlue
@@ -339,6 +416,65 @@ fun DeployScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MetroWhite
                 )
+            }
+        }
+
+        // Recent GitHub Builds Quick-Loader
+        if (deployState.recentBuilds.isNotEmpty()) {
+            MetroSectionHeader(
+                title = stringResource(R.string.deploy_recent_builds_header),
+                trailing = {
+                    Text(
+                        text = "${deployState.recentBuilds.size} SAVED",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MetroTextMuted
+                    )
+                }
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                deployState.recentBuilds.take(8).forEach { pkg ->
+                    val isActive = deployState.mainPackage?.filePath == pkg.filePath
+                    Surface(
+                        shape = RoundedCornerShape(0.dp),
+                        color = if (isActive) MetroSurfaceElevated else MetroSurface,
+                        border = BorderStroke(if (isActive) 2.dp else 1.dp, if (isActive) MetroTeal else MetroBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !deployState.isBusy) { onLoadRecentBuild(pkg) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = pkg.fileName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MetroWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${DevicePortalService.formatBytes(pkg.sizeBytes)} • Run #${pkg.runId ?: "-"} • ${pkg.dependencyPaths.size} dep(s)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isActive) MetroTeal else MetroTextSecondary
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteRecentBuild(pkg) },
+                                enabled = !deployState.isBusy
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = stringResource(R.string.cd_delete_package),
+                                    tint = MetroTextMuted
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -420,73 +556,99 @@ fun DeployScreen(
 }
 
 @Composable
-private fun PackageSelectionTile(
-    pkg: BuiltPackage,
-    selected: Boolean,
+private fun DeploySlotRow(
+    label: String,
+    file: DeployFileRef?,
+    icon: ImageVector,
+    accentColor: Color,
     enabled: Boolean,
-    onSelect: () -> Unit,
-    onDelete: () -> Unit
+    showRemoveButton: Boolean,
+    onPick: () -> Unit,
+    onRemove: () -> Unit,
+    pickTestTag: String,
+    removeTestTag: String
 ) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onSelect),
         shape = RoundedCornerShape(0.dp),
-        color = if (selected) MetroSurfaceElevated else MetroSurface,
-        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) MetroBlue else MetroBorder)
+        color = if (file != null) MetroSurfaceElevated else MetroSurface,
+        border = BorderStroke(1.dp, if (file != null) accentColor else MetroBorder),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = if (selected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+                imageVector = icon,
                 contentDescription = null,
-                tint = if (selected) MetroBlue else MetroTextMuted,
-                modifier = Modifier.size(22.dp)
+                tint = if (file != null) accentColor else MetroTextMuted,
+                modifier = Modifier.size(18.dp)
             )
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = pkg.fileName,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MetroWhite,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MetroTextSecondary
                 )
-                val origin = if (pkg.isImported) "LOCAL IMPORT" else "RUN #${pkg.runId ?: "-"}"
-                val extras = buildList {
-                    add(DevicePortalService.formatBytes(pkg.sizeBytes))
-                    add(origin)
-                    if (pkg.dependencyPaths.isNotEmpty()) add("${pkg.dependencyPaths.size} DEPS")
-                    if (pkg.certificatePath != null) add("CER")
-                }.joinToString(" • ")
-                Text(
-                    text = extras,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (selected) MetroCyan else MetroTextSecondary
-                )
-                if (pkg.promptExcerpt.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                if (file != null) {
                     Text(
-                        text = pkg.promptExcerpt,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MetroTextMuted,
+                        text = file.fileName,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MetroMonoFamily),
+                        color = MetroWhite,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Text(
+                        text = DevicePortalService.formatBytes(file.sizeBytes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MetroCyan
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.deploy_no_file_selected),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MetroTextMuted
+                    )
                 }
             }
-            IconButton(
-                onClick = onDelete,
-                enabled = enabled
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .background(MetroSurfaceSubtle)
+                    .border(1.dp, MetroBlue)
+                    .testTag(pickTestTag)
+                    .clickable(enabled = enabled, onClick = onPick)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Delete,
-                    contentDescription = stringResource(R.string.cd_delete_package),
-                    tint = MetroTextMuted
+                Text(
+                    text = stringResource(R.string.deploy_pick_file),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MetroWhite
                 )
+            }
+            if (showRemoveButton) {
+                Spacer(modifier = Modifier.width(6.dp))
+                IconButton(
+                    onClick = onRemove,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(MetroSurfaceSubtle)
+                        .border(1.dp, MetroBorderStrong)
+                        .testTag(removeTestTag)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.cd_remove_slot),
+                        tint = MetroRed,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

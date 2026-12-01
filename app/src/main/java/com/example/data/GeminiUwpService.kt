@@ -1,7 +1,8 @@
 package com.example.data
 
 import com.example.model.AppSettings
-import com.example.model.GeneratedUwpCode
+import com.example.model.ChatMessage
+import com.example.model.ChatRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -14,6 +15,13 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+data class GeneratedHtmlResult(
+    val indexHtml: String,
+    val summary: String,
+    val suggestedAppName: String?,
+    val modelUsed: String
+)
+
 class GeminiUwpService {
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -22,49 +30,61 @@ class GeminiUwpService {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    suspend fun generateUwpApp(
+    suspend fun generateMetroHtmlApp(
         apiKey: String,
-        userPrompt: String,
-        targetNamespace: String,
+        history: List<ChatMessage>,
+        latestUserMessage: String,
+        currentIndexHtml: String?,
+        appName: String,
         hereMapsApiKey: String,
         modelId: String = AppSettings.DEFAULT_GEMINI_MODEL,
         onModelFallback: (failedModel: String, httpCode: Int, reason: String, nextModel: String) -> Unit = { _, _, _, _ -> }
-    ): GeneratedUwpCode = withContext(Dispatchers.IO) {
+    ): GeneratedHtmlResult = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         require(cleanKey.isNotEmpty()) { "Gemini API Key is missing. Configure it in Settings." }
-        require(userPrompt.isNotBlank()) { "App description prompt cannot be empty." }
+        require(latestUserMessage.isNotBlank()) { "Describe your Windows Phone app or change request first." }
+
         val sanitizedModel = sanitizeModelId(modelId)
         val fallbackChain = buildFallbackChain(sanitizedModel)
+        val systemInstruction = buildMetroHtmlSystemInstruction()
 
-        val systemInstruction = buildStrictSystemInstruction(targetNamespace)
-        val composedUserPrompt = buildUserPrompt(userPrompt, targetNamespace, hereMapsApiKey)
+        val contentsArray = JSONArray()
+        // Include recent multi-turn chat context (excluding error messages)
+        history.filterNot { it.isError }.takeLast(8).forEach { msg ->
+            val role = if (msg.role == ChatRole.USER) "user" else "model"
+            contentsArray.put(
+                JSONObject().apply {
+                    put("role", role)
+                    put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                }
+            )
+        }
+
+        val composedTurn = buildUserTurnPrompt(
+            latestUserMessage = latestUserMessage,
+            currentIndexHtml = currentIndexHtml,
+            appName = appName,
+            hereMapsApiKey = hereMapsApiKey
+        )
+        contentsArray.put(
+            JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", composedTurn)))
+            }
+        )
 
         val requestPayload = JSONObject().apply {
             put(
                 "system_instruction",
                 JSONObject().apply {
-                    put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemInstruction))
-                    )
+                    put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
                 }
             )
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", composedUserPrompt))
-                        )
-                    }
-                )
-            )
+            put("contents", contentsArray)
             put(
                 "generationConfig",
                 JSONObject().apply {
-                    put("temperature", 0.2)
+                    put("temperature", 0.25)
                     put("responseMimeType", "application/json")
                     put(
                         "responseSchema",
@@ -73,19 +93,14 @@ class GeminiUwpService {
                             put(
                                 "properties",
                                 JSONObject().apply {
-                                    put(
-                                        "MainPage.xaml",
-                                        JSONObject().put("type", "STRING")
-                                    )
-                                    put(
-                                        "MainPage.xaml.cs",
-                                        JSONObject().put("type", "STRING")
-                                    )
+                                    put("index.html", JSONObject().put("type", "STRING"))
+                                    put("summary", JSONObject().put("type", "STRING"))
+                                    put("suggestedAppName", JSONObject().put("type", "STRING"))
                                 }
                             )
                             put(
                                 "required",
-                                JSONArray().put("MainPage.xaml").put("MainPage.xaml.cs")
+                                JSONArray().put("index.html").put("summary")
                             )
                         }
                     )
@@ -145,21 +160,22 @@ class GeminiUwpService {
                     }
                 }.trim()
 
-                val codeJson = extractJsonObject(combinedText)
-                val xaml = codeJson.optString("MainPage.xaml", "").trim()
-                val codeBehind = codeJson.optString("MainPage.xaml.cs", "").trim()
+                val parsedJson = extractJsonObject(combinedText)
+                val html = parsedJson.optString("index.html", "").trim()
+                val summary = parsedJson.optString("summary", "").trim()
+                    .ifBlank { "Updated Lumia Metro HTML5 app." }
+                val suggestedName = parsedJson.optString("suggestedAppName", "")
+                    .trim()
+                    .takeIf { it.isNotBlank() }
 
-                if (xaml.isEmpty() || codeBehind.isEmpty()) {
-                    throw IOException(
-                        "Gemini ($currentModel) JSON response missing non-empty \"MainPage.xaml\" or \"MainPage.xaml.cs\" keys."
-                    )
+                if (html.isEmpty()) {
+                    throw IOException("Gemini ($currentModel) JSON response missing non-empty \"index.html\".")
                 }
 
-                GeneratedUwpCode(
-                    mainPageXaml = xaml,
-                    mainPageXamlCs = codeBehind,
-                    namespaceUsed = targetNamespace,
-                    promptSummary = userPrompt.trim().take(120),
+                GeneratedHtmlResult(
+                    indexHtml = html,
+                    summary = summary,
+                    suggestedAppName = suggestedName,
                     modelUsed = currentModel
                 )
             }
@@ -183,67 +199,80 @@ class GeminiUwpService {
         }
     }
 
-    private fun buildStrictSystemInstruction(targetNamespace: String): String {
+    private fun buildMetroHtmlSystemInstruction(): String {
         return """
-You are a senior Windows 10 Mobile UWP (Universal Windows Platform) architect generating 100% compilable XAML and C# code for Microsoft Lumia devices running Windows 10 Mobile (Target SDK 10.0.14393 / Anniversary Update, ARM).
+You are a senior Windows Phone / Lumia Metro UI engineer creating complete, production-ready, NO-STUB single-file HTML5/CSS/ES5-JavaScript applications (`index.html`) that run identically inside Android WebView Preview AND Windows 10 Mobile (SDK 10.0.10586.0 EdgeHTML WebView).
 
 STRICT OUTPUT FORMAT:
-- Return ONLY a single valid JSON object with EXACTLY two string keys: "MainPage.xaml" and "MainPage.xaml.cs".
-- Do NOT include markdown fences, commentary, or any extra keys.
+- Return ONLY a single valid JSON object with keys:
+  - "index.html": Complete self-contained HTML5 document (`<!DOCTYPE html>...</html>`) with all CSS in `<style>` and all JS in `<script>`.
+  - "summary": A concise 1–3 sentence summary of what you built or changed.
+  - "suggestedAppName": Short 1–3 word Windows Phone app title (e.g., "HERE Maps", "Metro Notes").
+- Do NOT include markdown fences or extra text outside the JSON object.
 
-STRICT UWP 10.0.14393 COMPILER RULES (MANDATORY):
-1. Namespace & Class:
-   - In MainPage.xaml: x:Class="$targetNamespace.MainPage"
-   - In MainPage.xaml.cs: namespace $targetNamespace { public sealed partial class MainPage : Page { ... } }
-   - Never add extra external NuGet packages or third-party assemblies. Use ONLY built-in .NET Core / Windows.UI.Xaml / Windows.Devices / Windows.Storage / Windows.Web.Http / Windows.System / Windows.Data.Json APIs present in UWP SDK 10.0.14393.
-2. C# Language Compatibility (C# 7.0 / 7.3 safe):
-   - NEVER use C# 8+ syntax: no "using var", no switch expressions, no nullable reference annotations (string?), no target-typed new(), no file-scoped namespaces, no records, no global usings.
-   - Include all required "using" directives at the top of MainPage.xaml.cs.
-   - Always call this.InitializeComponent(); in the MainPage() constructor.
-   - Every x:Name and Click/SelectionChanged/Loaded/Toggled event handler referenced in MainPage.xaml MUST exist with the exact matching signature in MainPage.xaml.cs.
-3. XAML 10.0.14393 Compatibility:
-   - NEVER use WinUI 2/3 controls (no muxc:, no NavigationView, no InfoBar, no TeachingTip, no NumberBox, no DropDownButton, no TabView).
-   - NEVER put CornerRadius on Grid, StackPanel, or RelativePanel (only Border or Button supports CornerRadius, and use CornerRadius="0" for authentic Metro UI).
-   - NEVER put Spacing on StackPanel (Spacing was added in 17763 and FAILS to compile on 14393 — use Margin on child elements instead!).
-   - NEVER use x:DefaultBindMode or KeyboardAccelerators.
-   - Use standard UWP 14393 controls: Grid, StackPanel, ScrollViewer, Pivot, PivotItem, Border, TextBlock, TextBox, Button, ToggleSwitch, Slider, ProgressBar, ListView, ComboBox, CommandBar, AppBarButton, SymbolIcon, WebView, Canvas.
-4. Visual Aesthetic & Ergonomics:
-   - Authentic Windows Phone Dark Metro OLED UI: Background="#000000", surface tiles "#1A1A1A", accent "#0078D7", crisp white "#FFFFFF" and muted "#A6A6A6" text, sharp 0 corner radius, generous touch targets for phone screens (360-480epx wide).
-5. Maps / Offline / Power Saving Apps:
-   - If the user asks for Maps, HERE Maps, or OpenStreetMap (OSM) offline/caching: use a UWP WebView with inline HTML/JavaScript/Canvas or tile-fetching logic (or Windows.UI.Xaml.Controls.Maps.MapControl if appropriate, avoiding unreferenced assemblies; WebView with embedded Leaflet/custom slippy-map tile canvas + LocalStorage/ApplicationData tile cache works reliably on every Lumia without missing MapServiceToken crashes!), GPS via Windows.Devices.Geolocation.Geolocator with try/catch permission handling, and real power-saving controls (adaptive GPS interval, OLED dark theme toggle, offline tile cache mode, screen wake toggle via DisplayRequest).
-6. Zero Runtime Crashes:
-   - Wrap hardware, network, geolocation, and file I/O calls in try/catch blocks and display clear status messages in the UI.
+STRICT ES5 JAVASCRIPT RULES (CRITICAL FOR WINDOWS 10 MOBILE 10586 EDGEHTML):
+- Write 100% STRICT ES5 JavaScript ONLY:
+  - Use ONLY `var` (NEVER `let`, NEVER `const`).
+  - Use ONLY `function(...) { ... }` (NEVER arrow functions `=>`).
+  - Use ONLY string concatenation `"a" + b` (NEVER template literals with backticks).
+  - Use ONLY `XMLHttpRequest` for network requests (NEVER `fetch`, NEVER `async`/`await`, NEVER `Promise`, NEVER `class`, NEVER destructuring, NEVER spread `...`, NEVER default function parameters).
+  - Wrap all external calls, JSON parsing, and localStorage calls in `try { ... } catch (e) { ... }`.
+  - NO PLACEHOLDERS OR STUBS: Every button, pivot tab, toggle, search, map control, and feature MUST be fully implemented and interactive immediately.
+
+AUTHENTIC LUMIA METRO UI DESIGN:
+- Pure OLED black background (`#000000`), `#1A1A1A` tile surfaces, `#2E2E2E` hairline borders.
+- Primary accents: Lumia Teal (`#00ABA9`) and Metro Cobalt Blue (`#0078D7`).
+- Sharp `0px` corners everywhere (`border-radius: 0 !important;`).
+- Typography: `font-family: "Segoe WP", "Segoe UI", "Open Sans", sans-serif;` with large light lowercase Metro pivot headers (`32px`, `font-weight: 300`), crisp uppercase micro-labels (`11px`, `letter-spacing: 1.2px`), and generous touch targets (`min-height: 44px`).
+- Responsive mobile viewport: `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">`.
+- Include a Metro Pivot navigation bar at the top AND a `settings` pivot tab with a working "Vibration Haptics" toggle wired to `window.LumiaBridge.setHaptics(enabled)` + `window.LumiaBridge.vibrate(40)`.
+
+NATIVE HARDWARE BRIDGE (`window.LumiaBridge` — PRE-INJECTED BY HOST):
+Always check `if (window.LumiaBridge)` before calling, with graceful fallback:
+- `window.LumiaBridge.vibrate(ms)` — triggers Lumia MetroHaptics / Android vibrator.
+- `window.LumiaBridge.setHaptics(enabled)` — toggles hardware haptics on/off.
+- `window.LumiaBridge.speak(text)` — speaks text aloud via Lumia SpeechSynthesizer / Android TTS.
+- `window.LumiaBridge.getLocation("onLumiaLocation")` — requests real GPS and invokes `window.onLumiaLocation(lat, lon, accuracy, speed, err)`! Always define `window.onLumiaLocation = function(lat, lon, accuracy, speed, err) { ... };` globally if the app uses GPS/Maps.
+- `window.LumiaBridge.saveFile(filename, content)` — persists text/JSON to UWP LocalFolder / Android sandbox.
+- `window.LumiaBridge.loadFile(filename, "onLumiaFileLoaded")` — reads persisted data and invokes `window.onLumiaFileLoaded(content)` (also returns cached string synchronously).
+
+MAPS / HERE MAPS / OSM OFFLINE APPS:
+- Build a real interactive slippy-tile HTML5 `<canvas>` map engine right inside `index.html` (no external CDN scripts required so it works offline & on 10586!) supporting touch drag pan, +/- zoom buttons, pinch/double-tap zoom, OpenStreetMap tiles (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`), HERE Maps Raster tiles (using the provided HERE API key when present), offline tile caching via `localStorage` / `LumiaBridge.saveFile`, live GPS marker via `LumiaBridge.getLocation`, voice turn/status announcements via `LumiaBridge.speak`, haptic feedback via `LumiaBridge.vibrate`, and OLED Power Saving / Pure Black HUD Compass mode!
         """.trimIndent()
     }
 
-    private fun buildUserPrompt(
-        userPrompt: String,
-        targetNamespace: String,
+    private fun buildUserTurnPrompt(
+        latestUserMessage: String,
+        currentIndexHtml: String?,
+        appName: String,
         hereMapsApiKey: String
     ): String {
         val sb = StringBuilder()
-        sb.appendLine("Target UWP Namespace: $targetNamespace")
-        sb.appendLine("User App Specification:")
-        sb.appendLine(userPrompt.trim())
+        sb.appendLine("Current App Name: ${appName.trim().ifBlank { "Lumia App" }}")
+        if (!currentIndexHtml.isNullOrBlank()) {
+            sb.appendLine()
+            sb.appendLine("CURRENT index.html (apply the user's requested changes/fixes to this app and return the FULL updated index.html — never truncate or omit working features):")
+            sb.appendLine(currentIndexHtml.take(28_000))
+        }
+        sb.appendLine()
+        sb.appendLine("USER REQUEST:")
+        sb.appendLine(latestUserMessage.trim())
 
-        val mentionsMaps = userPrompt.contains("map", ignoreCase = true) ||
-            userPrompt.contains("here", ignoreCase = true) ||
-            userPrompt.contains("osm", ignoreCase = true) ||
-            userPrompt.contains("gps", ignoreCase = true) ||
-            userPrompt.contains("nav", ignoreCase = true)
+        val mentionsMaps = latestUserMessage.contains("map", ignoreCase = true) ||
+            latestUserMessage.contains("here", ignoreCase = true) ||
+            latestUserMessage.contains("osm", ignoreCase = true) ||
+            latestUserMessage.contains("gps", ignoreCase = true) ||
+            latestUserMessage.contains("nav", ignoreCase = true) ||
+            (currentIndexHtml?.contains("openstreetmap", ignoreCase = true) == true)
 
         if (hereMapsApiKey.isNotBlank() && mentionsMaps) {
             sb.appendLine()
-            sb.appendLine(
-                "HERE Maps API Key provided by user for map tiles/routing requests: ${hereMapsApiKey.trim()}"
-            )
-            sb.appendLine(
-                "Integrate this HERE Maps API key into the map tile/geocoding endpoint configuration (with OpenStreetMap fallback if offline or rate-limited)."
-            )
+            sb.appendLine("HERE Maps API Key configured by user: ${hereMapsApiKey.trim()}")
+            sb.appendLine("Wire this HERE Maps API key into the HERE raster tile URL option, with automatic OpenStreetMap fallback when offline or unavailable.")
         }
 
         sb.appendLine()
-        sb.appendLine("Return strictly the JSON object with keys \"MainPage.xaml\" and \"MainPage.xaml.cs\".")
+        sb.appendLine("Return ONLY valid JSON with \"index.html\", \"summary\", and \"suggestedAppName\". Strict ES5 JavaScript only!")
         return sb.toString()
     }
 

@@ -1,50 +1,80 @@
 <resources>
     <string name="app_name">Lumia Metro Builder</string>
 
-    <!-- Navigation Tabs -->
-    <string name="nav_build">Build</string>
+    <!-- 5 Bottom Navigation Tabs -->
+    <string name="nav_chat">Chat</string>
+    <string name="nav_preview">Preview</string>
+    <string name="nav_artifacts">Artifacts</string>
     <string name="nav_deploy">Deploy</string>
     <string name="nav_settings">Settings</string>
 
-    <!-- Build Screen -->
-    <string name="build_title">build</string>
-    <string name="build_subtitle">UWP CLOUD COMPILER PIPELINE</string>
-    <string name="build_prompt_label">WINDOWS PHONE APP SPECIFICATION</string>
-    <string name="build_prompt_placeholder">Describe the Windows 10 Mobile UWP app to generate (XAML + C#)… e.g., offline map navigator, Metro weather hub, or audio utility.</string>
-    <string name="build_quick_fill_label">QUICK-FILL PRESETS</string>
-    <string name="build_preset_here_osm">HERE Maps + OSM Offline + Power Saving</string>
-    <string name="build_preset_telemetry">Lumia System &amp; Battery Hub</string>
-    <string name="build_preset_notes">Metro Markdown Notes</string>
-    <string name="build_action_generate">GENERATE &amp; BUILD .APPX</string>
-    <string name="build_action_cancel">ABORT PIPELINE</string>
-    <string name="build_action_view_code">INSPECT XAML / C#</string>
-    <string name="build_action_open_deploy">DEPLOY .APPX</string>
-    <string name="build_action_open_github">OPEN RUN</string>
+    <!-- Chat Tab -->
+    <string name="chat_title">chat</string>
+    <string name="chat_subtitle">LUMIA METRO AI STUDIO</string>
+    <string name="chat_app_name_label">APP NAME (PACKAGE IDENTITY)</string>
+    <string name="chat_app_name_hint">e.g. HERE Maps</string>
+    <string name="chat_prompt_placeholder">Describe a Windows Phone app or ask for changes…</string>
+    <string name="chat_send_button">SEND</string>
+    <string name="chat_new_session">NEW</string>
+    <string name="chat_quick_fill_label">QUICK-FILL PRESETS</string>
+    <string name="chat_preset_here_osm">HERE Maps + OSM Offline + Power Saving</string>
+    <string name="chat_preset_telemetry">Lumia System &amp; Battery Hub</string>
+    <string name="chat_preset_notes">Metro Markdown Notes</string>
+    <string name="chat_empty_title">BUILD WINDOWS PHONE APPS WITHOUT A PC</string>
+    <string name="chat_empty_body">Describe your Lumia app below or tap a preset. Gemini generates a live Metro HTML5/ES5 app you can test in Preview, then compiles a signed .appx on GitHub Actions.</string>
+    <string name="chat_action_preview">LIVE PREVIEW</string>
+    <string name="chat_action_artifacts">ARTIFACTS</string>
+    <string name="chat_action_build_appx">BUILD .APPX ON GITHUB</string>
+    <string name="chat_action_cancel">ABORT</string>
+    <string name="chat_action_open_deploy">GO TO DEPLOY</string>
+    <string name="chat_action_open_github">OPEN RUN</string>
     <string name="build_terminal_title">LIVE PIPELINE LOG</string>
-    <string name="build_terminal_empty">Ready. Configure Gemini &amp; GitHub keys in Settings, enter a prompt, and tap Generate &amp; Build .appx.</string>
+    <string name="build_terminal_empty">Ready. Chat to generate &amp; iterate on your app, test it in Preview, then tap Build .APPX on GitHub.</string>
     <string name="build_clear_logs">CLEAR</string>
-    <string name="build_copy_code">COPY</string>
-    <string name="build_close">CLOSE</string>
 
-    <!-- Deploy Screen -->
+    <!-- Preview Tab -->
+    <string name="preview_title">preview</string>
+    <string name="preview_subtitle">INTERACTIVE LUMIA WEBVIEW</string>
+    <string name="preview_frame_lumia">LUMIA 1020</string>
+    <string name="preview_frame_full">FULL SCREEN</string>
+    <string name="preview_refresh">REFRESH</string>
+    <string name="preview_build_github">BUILD .APPX</string>
+    <string name="preview_empty_title">NO APP GENERATED YET</string>
+    <string name="preview_empty_hint">Generate a Windows Phone Metro app in the Chat tab to test it live here with real Android vibration, TTS speech, and GPS.</string>
+    <string name="preview_go_chat">OPEN CHAT</string>
+    <string name="preview_gps_permission">ENABLE GPS</string>
+
+    <!-- Artifacts Tab -->
+    <string name="artifacts_title">artifacts</string>
+    <string name="artifacts_subtitle">HTML5 + UWP 10586 BRIDGE</string>
+    <string name="artifacts_copy">COPY</string>
+    <string name="artifacts_copied">COPIED</string>
+    <string name="artifacts_empty_title">NO ARTIFACTS GENERATED</string>
+    <string name="artifacts_empty_hint">Generate an app in Chat to inspect index.html, MainPage.xaml, MainPage.xaml.cs, and Package.appxmanifest.</string>
+
+    <!-- Deploy Tab -->
     <string name="deploy_title">deploy</string>
     <string name="deploy_subtitle">LUMIA WINDOWS DEVICE PORTAL</string>
     <string name="deploy_portal_header">TARGET DEVICE</string>
     <string name="deploy_test_connection">TEST CONNECTION</string>
     <string name="deploy_refresh_apps">REFRESH APPS</string>
-    <string name="deploy_packages_header">APPX PACKAGES</string>
-    <string name="deploy_import_local">IMPORT LOCAL .APPX</string>
+    <string name="deploy_import_zip_appx">IMPORT LOCAL .ZIP / .APPX</string>
+    <string name="deploy_slots_header">DEPLOYMENT PACKAGE SLOTS</string>
+    <string name="deploy_main_slot_label">MAIN APP PACKAGE (.APPX / .APPXBUNDLE)</string>
+    <string name="deploy_cert_slot_label">CERTIFICATE (OPTIONAL .CER)</string>
+    <string name="deploy_deps_header">DEPENDENCIES (.APPX)</string>
+    <string name="deploy_add_dependency">+ ADD DEPENDENCY</string>
+    <string name="deploy_pick_file">PICK</string>
+    <string name="deploy_no_file_selected">No file selected</string>
+    <string name="deploy_recent_builds_header">RECENT GITHUB BUILDS</string>
     <string name="deploy_install_button">INSTALL TO LUMIA</string>
     <string name="deploy_installing">DEPLOYING TO LUMIA…</string>
-    <string name="deploy_no_packages_title">NO .APPX PACKAGES READY</string>
-    <string name="deploy_no_packages_hint">Build an app in the Build tab or import a local .appx / .appxbundle file to deploy directly over Wi-Fi.</string>
     <string name="deploy_terminal_title">DEVICE PORTAL CONSOLE</string>
     <string name="deploy_terminal_empty">Connect your Lumia to the same Wi-Fi hotspot, enable Developer Mode + Device Portal, and tap Test Connection.</string>
     <string name="deploy_installed_apps_header">INSTALLED UWP PACKAGES</string>
     <string name="deploy_launch_app">LAUNCH</string>
-    <string name="deploy_delete_package">DELETE</string>
 
-    <!-- Settings Screen -->
+    <!-- Settings Tab -->
     <string name="settings_title">settings</string>
     <string name="settings_subtitle">CREDENTIALS &amp; TARGET ENDPOINTS</string>
     <string name="settings_section_ai">AI &amp; MAPS API KEYS</string>
@@ -74,5 +104,7 @@
     <string name="cd_header_artwork">Metro geometric accent tiles</string>
     <string name="cd_clear_logs">Clear terminal logs</string>
     <string name="cd_delete_package">Delete local package</string>
-    <string name="cd_close_dialog">Close code viewer</string>
+    <string name="cd_remove_slot">Remove slot</string>
+    <string name="cd_refresh_preview">Refresh WebView preview</string>
+    <string name="cd_new_chat">Start a new chat session</string>
 </resources>

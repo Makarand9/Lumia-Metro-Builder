@@ -8,9 +8,15 @@ import com.example.data.DevicePortalService
 import com.example.data.GeminiUwpService
 import com.example.data.GitHubCompilerService
 import com.example.data.SettingsRepository
+import com.example.data.UwpShellTemplates
+import com.example.model.AppIdentityHelper
 import com.example.model.AppSettings
 import com.example.model.BuildUiState
 import com.example.model.BuiltPackage
+import com.example.model.ChatMessage
+import com.example.model.ChatRole
+import com.example.model.DependencySlot
+import com.example.model.DeployFileRef
 import com.example.model.DeployStage
 import com.example.model.DeployUiState
 import com.example.model.LogEntry
@@ -36,7 +42,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
     private val gitHubService = GitHubCompilerService(application)
     private val portalService = DevicePortalService(application)
 
-    private val logIdCounter = AtomicLong(1L)
+    private val idCounter = AtomicLong(10L)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val _settings = MutableStateFlow(settingsRepo.loadSettings())
@@ -48,16 +54,42 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
     private val _buildState = MutableStateFlow(BuildUiState())
     val buildState: StateFlow<BuildUiState> = _buildState.asStateFlow()
 
-    private val _deployState = MutableStateFlow(
-        DeployUiState(
-            packages = settingsRepo.loadBuiltPackages(),
-            selectedPackageId = settingsRepo.loadBuiltPackages().firstOrNull()?.id
-        )
-    )
+    private val _deployState = MutableStateFlow(createInitialDeployState())
     val deployState: StateFlow<DeployUiState> = _deployState.asStateFlow()
 
-    private var activeBuildJob: Job? = null
+    private var cachedRepoManifestXml: String? = null
+    private var activeChatJob: Job? = null
+    private var activeGitHubJob: Job? = null
     private var activeDeployJob: Job? = null
+
+    private fun createInitialDeployState(): DeployUiState {
+        val recent = settingsRepo.loadBuiltPackages()
+        val latest = recent.firstOrNull()
+        val initialMain = latest?.let { pkg ->
+            val f = File(pkg.filePath)
+            if (f.exists()) DeployFileRef(pkg.fileName, pkg.filePath, f.length()) else null
+        }
+        val initialCert = latest?.certificatePath?.let { path ->
+            val f = File(path)
+            if (f.exists()) DeployFileRef(f.name, f.absolutePath, f.length()) else null
+        }
+        val initialDeps = latest?.dependencyPaths
+            ?.mapNotNull { path ->
+                val f = File(path)
+                if (f.exists()) DependencySlot(idCounter.getAndIncrement(), DeployFileRef(f.name, f.absolutePath, f.length())) else null
+            }
+            .orEmpty()
+            .ifEmpty { listOf(DependencySlot(id = idCounter.getAndIncrement(), file = null)) }
+
+        return DeployUiState(
+            mainPackage = initialMain,
+            certificate = initialCert,
+            dependencySlots = initialDeps,
+            recentBuilds = recent
+        )
+    }
+
+    // === SETTINGS ===
 
     fun saveSettings(updated: AppSettings) {
         settingsRepo.saveSettings(updated)
@@ -85,20 +117,87 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         saveSettings(reset)
     }
 
-    fun updatePrompt(newPrompt: String) {
-        _buildState.update { it.copy(prompt = newPrompt, errorMessage = null) }
+    // === CHAT & APP NAME ===
+
+    fun updateAppName(newName: String) {
+        _buildState.update { state ->
+            val updatedArtifacts = state.artifacts?.let { existing ->
+                UwpShellTemplates.buildArtifacts(
+                    indexHtml = existing.indexHtml,
+                    appName = newName.trim().ifBlank { BuildUiState.DEFAULT_APP_NAME },
+                    existingManifestXml = cachedRepoManifestXml,
+                    modelUsed = existing.modelUsed
+                )
+            }
+            state.copy(
+                appName = newName,
+                userEditedAppName = newName.isNotBlank(),
+                artifacts = updatedArtifacts
+            )
+        }
+    }
+
+    fun updateComposerInput(newText: String) {
+        _buildState.update { state ->
+            val inferredName = if (!state.userEditedAppName && newText.trim().length >= 6) {
+                AppIdentityHelper.inferShortAppName(newText)
+            } else {
+                state.appName
+            }
+            state.copy(
+                composerInput = newText,
+                appName = inferredName,
+                errorMessage = null
+            )
+        }
     }
 
     fun applyHereMapsOsmPreset() {
-        updatePrompt(PRESET_HERE_OSM_POWER_SAVING)
+        _buildState.update { state ->
+            state.copy(
+                composerInput = PRESET_HERE_OSM_POWER_SAVING,
+                appName = if (!state.userEditedAppName) "HERE Maps" else state.appName,
+                errorMessage = null
+            )
+        }
     }
 
     fun applyTelemetryPreset() {
-        updatePrompt(PRESET_LUMIA_TELEMETRY)
+        _buildState.update { state ->
+            state.copy(
+                composerInput = PRESET_LUMIA_TELEMETRY,
+                appName = if (!state.userEditedAppName) "Lumia Hub" else state.appName,
+                errorMessage = null
+            )
+        }
     }
 
     fun applyMarkdownNotesPreset() {
-        updatePrompt(PRESET_METRO_NOTES)
+        _buildState.update { state ->
+            state.copy(
+                composerInput = PRESET_METRO_NOTES,
+                appName = if (!state.userEditedAppName) "Metro Notes" else state.appName,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun startNewChat() {
+        activeChatJob?.cancel()
+        _buildState.update {
+            it.copy(
+                appName = BuildUiState.DEFAULT_APP_NAME,
+                userEditedAppName = false,
+                composerInput = "",
+                messages = emptyList(),
+                isGeneratingHtml = false,
+                artifacts = null,
+                errorMessage = null,
+                stage = if (it.isCompilingGitHub) it.stage else PipelineStage.IDLE,
+                statusHeadline = if (it.isCompilingGitHub) it.statusHeadline else "STANDBY",
+                previewRevision = it.previewRevision + 1
+            )
+        }
     }
 
     fun clearBuildLogs() {
@@ -109,93 +208,68 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         _deployState.update { it.copy(logs = emptyList()) }
     }
 
-    fun cancelBuildPipeline() {
-        activeBuildJob?.cancel()
-        activeBuildJob = null
-        appendBuildLog("ABORT", "Build pipeline cancelled by user.", LogLevel.WARNING)
-        _buildState.update {
-            it.copy(
-                isRunning = false,
-                stage = PipelineStage.IDLE,
-                statusHeadline = "ABORTED"
-            )
-        }
-    }
+    fun sendChatMessage() {
+        val state = _buildState.value
+        if (state.isGeneratingHtml) return
 
-    fun startBuildPipeline() {
-        if (_buildState.value.isRunning) return
+        val prompt = state.composerInput.trim()
+        if (prompt.isBlank()) {
+            _buildState.update { it.copy(errorMessage = "Describe your Windows Phone app or requested changes first.") }
+            return
+        }
 
         val currentSettings = _settings.value
-        val userPrompt = _buildState.value.prompt.trim()
-
-        if (userPrompt.isBlank()) {
-            _buildState.update {
-                it.copy(errorMessage = "Describe the Windows Phone app you want to build first.")
-            }
-            return
-        }
         if (currentSettings.geminiApiKey.isBlank()) {
-            _buildState.update {
-                it.copy(errorMessage = "Gemini API Key is not set. Add it in the Settings tab.")
-            }
-            return
-        }
-        if (currentSettings.githubToken.isBlank()) {
-            _buildState.update {
-                it.copy(errorMessage = "GitHub Token (github_pat_…) is not set. Add it in the Settings tab.")
-            }
+            _buildState.update { it.copy(errorMessage = "Gemini API Key is not set. Add it in the Settings tab.") }
             return
         }
 
-        activeBuildJob?.cancel()
-        activeBuildJob = viewModelScope.launch {
-            _buildState.update {
-                it.copy(
-                    isRunning = true,
-                    stage = PipelineStage.INSPECTING_REPO,
-                    statusHeadline = "INITIALIZING PIPELINE",
-                    pollAttempt = 0,
-                    activeRunId = null,
-                    activeRunHtmlUrl = null,
-                    errorMessage = null,
-                    logs = emptyList()
-                )
-            }
+        val inferredAppName = if (!state.userEditedAppName) {
+            AppIdentityHelper.inferShortAppName(prompt)
+        } else {
+            state.effectiveAppName
+        }
+
+        val userMsg = ChatMessage(
+            id = idCounter.getAndIncrement(),
+            role = ChatRole.USER,
+            text = prompt,
+            timestamp = timeFormat.format(Date())
+        )
+
+        val historyBefore = state.messages
+        val currentHtml = state.artifacts?.indexHtml
+
+        _buildState.update {
+            it.copy(
+                appName = inferredAppName,
+                composerInput = "",
+                messages = it.messages + userMsg,
+                isGeneratingHtml = true,
+                stage = PipelineStage.GENERATING_CODE,
+                statusHeadline = "GENERATING HTML5 APP",
+                errorMessage = null
+            )
+        }
+
+        activeChatJob?.cancel()
+        activeChatJob = viewModelScope.launch {
+            val activeModel = currentSettings.geminiModel.trim()
+                .ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
+            appendBuildLog(
+                "CHAT",
+                "Generating Metro HTML5/ES5 app via $activeModel" +
+                    if (currentSettings.hereMapsApiKey.isNotBlank()) " (HERE Maps key linked)…" else "…",
+                LogLevel.STEP
+            )
 
             try {
-                val repoSlug = "${currentSettings.githubOwner}/${currentSettings.githubRepo}"
-                appendBuildLog("INIT", "Target repository: $repoSlug", LogLevel.STEP)
-
-                // Step 0: Detect UWP x:Class namespace from existing repo template
-                appendBuildLog("REPO", "Checking ${GitHubCompilerService.XAML_PATH} for UWP namespace…", LogLevel.INFO)
-                val targetNamespace = gitHubService.detectTemplateNamespace(
-                    token = currentSettings.githubToken,
-                    owner = currentSettings.githubOwner,
-                    repo = currentSettings.githubRepo
-                )
-                appendBuildLog("REPO", "Matched UWP namespace: $targetNamespace", LogLevel.SUCCESS)
-
-                // Step 1: Gemini UWP Code Generation
-                val activeModel = currentSettings.geminiModel.trim()
-                    .ifBlank { AppSettings.DEFAULT_GEMINI_MODEL }
-                _buildState.update {
-                    it.copy(
-                        stage = PipelineStage.GENERATING_CODE,
-                        statusHeadline = "CALLING ${activeModel.uppercase()}"
-                    )
-                }
-                val hasHereKey = currentSettings.hereMapsApiKey.isNotBlank()
-                appendBuildLog(
-                    "STEP 1/4",
-                    "Requesting MainPage.xaml & MainPage.xaml.cs from $activeModel" +
-                        if (hasHereKey) " (HERE Maps key attached)…" else "…",
-                    LogLevel.STEP
-                )
-
-                val generated = geminiService.generateUwpApp(
+                val result = geminiService.generateMetroHtmlApp(
                     apiKey = currentSettings.geminiApiKey,
-                    userPrompt = userPrompt,
-                    targetNamespace = targetNamespace,
+                    history = historyBefore,
+                    latestUserMessage = prompt,
+                    currentIndexHtml = currentHtml,
+                    appName = inferredAppName,
                     hereMapsApiKey = currentSettings.hereMapsApiKey,
                     modelId = activeModel,
                     onModelFallback = { failedModel, httpCode, reason, nextModel ->
@@ -211,60 +285,193 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                     }
                 )
 
-                _buildState.update { it.copy(generatedCode = generated) }
+                val finalAppName = if (!_buildState.value.userEditedAppName && !result.suggestedAppName.isNullOrBlank()) {
+                    result.suggestedAppName.take(24)
+                } else {
+                    _buildState.value.effectiveAppName
+                }
+
+                val artifacts = UwpShellTemplates.buildArtifacts(
+                    indexHtml = result.indexHtml,
+                    appName = finalAppName,
+                    existingManifestXml = cachedRepoManifestXml,
+                    modelUsed = result.modelUsed
+                )
+
+                val assistantMsg = ChatMessage(
+                    id = idCounter.getAndIncrement(),
+                    role = ChatRole.ASSISTANT,
+                    text = result.summary,
+                    timestamp = timeFormat.format(Date()),
+                    modelUsed = result.modelUsed,
+                    htmlSizeChars = result.indexHtml.length
+                )
+
                 appendBuildLog(
                     "GEMINI",
-                    "Generated via ${generated.modelUsed}: MainPage.xaml (${generated.mainPageXaml.length} chars) & MainPage.xaml.cs (${generated.mainPageXamlCs.length} chars).",
+                    "Generated index.html (${result.indexHtml.length} chars) via ${result.modelUsed}. Ready in Preview & Artifacts!",
                     LogLevel.SUCCESS
                 )
 
-                // Step 2: Commit MainPage.xaml & MainPage.xaml.cs via GitHub REST API
                 _buildState.update {
                     it.copy(
-                        stage = PipelineStage.COMMITTING_GITHUB,
-                        statusHeadline = "COMMITTING TO GITHUB"
+                        appName = finalAppName,
+                        messages = it.messages + assistantMsg,
+                        isGeneratingHtml = false,
+                        stage = PipelineStage.IDLE,
+                        statusHeadline = "PREVIEW READY",
+                        artifacts = artifacts,
+                        previewRevision = it.previewRevision + 1
                     )
                 }
-                appendBuildLog("STEP 2/4", "Committing ${GitHubCompilerService.XAML_PATH} via GitHub REST API…", LogLevel.STEP)
-                val xamlCommit = gitHubService.commitFile(
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "Gemini generation failed."
+                appendBuildLog("ERROR", msg, LogLevel.ERROR)
+                val errReply = ChatMessage(
+                    id = idCounter.getAndIncrement(),
+                    role = ChatRole.ASSISTANT,
+                    text = "Error: $msg",
+                    timestamp = timeFormat.format(Date()),
+                    isError = true
+                )
+                _buildState.update {
+                    it.copy(
+                        messages = it.messages + errReply,
+                        isGeneratingHtml = false,
+                        stage = PipelineStage.FAILED,
+                        statusHeadline = "GENERATION FAILED",
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    // === GITHUB CLOUD COMPILER PIPELINE ===
+
+    fun cancelActivePipeline() {
+        activeChatJob?.cancel()
+        activeGitHubJob?.cancel()
+        activeChatJob = null
+        activeGitHubJob = null
+        appendBuildLog("ABORT", "Operation cancelled by user.", LogLevel.WARNING)
+        _buildState.update {
+            it.copy(
+                isGeneratingHtml = false,
+                isCompilingGitHub = false,
+                stage = PipelineStage.IDLE,
+                statusHeadline = "ABORTED"
+            )
+        }
+    }
+
+    fun buildAppxOnGitHub() {
+        val state = _buildState.value
+        if (state.isCompilingGitHub) return
+
+        val artifacts = state.artifacts
+        if (artifacts == null) {
+            _buildState.update {
+                it.copy(errorMessage = "Generate an app in Chat first before compiling on GitHub.")
+            }
+            return
+        }
+
+        val currentSettings = _settings.value
+        if (currentSettings.githubToken.isBlank()) {
+            _buildState.update {
+                it.copy(errorMessage = "GitHub Token (github_pat_…) is not set. Add it in the Settings tab.")
+            }
+            return
+        }
+
+        activeGitHubJob?.cancel()
+        activeGitHubJob = viewModelScope.launch {
+            val appName = state.effectiveAppName
+            val safeSuffix = AppIdentityHelper.toSafePackageSuffix(appName)
+            val packageId = "LumiaBuilder.$safeSuffix"
+
+            _buildState.update {
+                it.copy(
+                    isCompilingGitHub = true,
+                    stage = PipelineStage.COMMITTING_GITHUB,
+                    statusHeadline = "COMMITTING TO GITHUB",
+                    pollAttempt = 0,
+                    activeRunId = null,
+                    activeRunHtmlUrl = null,
+                    errorMessage = null
+                )
+            }
+
+            try {
+                val repoSlug = "${currentSettings.githubOwner}/${currentSettings.githubRepo}"
+                appendBuildLog(
+                    "BUILD",
+                    "Packaging \"$appName\" ($packageId) for $repoSlug…",
+                    LogLevel.STEP
+                )
+
+                // Fetch repo's current Package.appxmanifest to preserve Publisher/Assets/Capabilities
+                appendBuildLog("MANIFEST", "Fetching ${GitHubCompilerService.MANIFEST_PATH}…", LogLevel.INFO)
+                val repoManifest = gitHubService.fetchTextFileIfExists(
                     token = currentSettings.githubToken,
                     owner = currentSettings.githubOwner,
                     repo = currentSettings.githubRepo,
-                    repoPath = GitHubCompilerService.XAML_PATH,
-                    content = generated.mainPageXaml,
-                    commitMessage = "Lumia Metro Builder: update MainPage.xaml"
+                    repoPath = GitHubCompilerService.MANIFEST_PATH
                 )
+                if (repoManifest != null) {
+                    cachedRepoManifestXml = repoManifest
+                }
+
+                val finalArtifacts = UwpShellTemplates.buildArtifacts(
+                    indexHtml = artifacts.indexHtml,
+                    appName = appName,
+                    existingManifestXml = repoManifest ?: cachedRepoManifestXml,
+                    modelUsed = artifacts.modelUsed
+                )
+                _buildState.update { it.copy(artifacts = finalArtifacts) }
+
                 appendBuildLog(
-                    "GITHUB",
-                    "Committed MainPage.xaml (sha ${xamlCommit.commitSha.take(7)})",
+                    "MANIFEST",
+                    "Patched Identity=\"$packageId\", DisplayName=\"$appName\", ShortName=\"${AppIdentityHelper.toShortTileName(appName)}\".",
                     LogLevel.SUCCESS
                 )
 
-                appendBuildLog("GITHUB", "Committing ${GitHubCompilerService.CS_PATH} via GitHub REST API…", LogLevel.INFO)
-                val csCommit = gitHubService.commitFile(
+                // Atomic single-commit push of MainPage.xaml + MainPage.xaml.cs + Package.appxmanifest
+                appendBuildLog(
+                    "GITHUB",
+                    "Committing MainPage.xaml, MainPage.xaml.cs & Package.appxmanifest in 1 commit…",
+                    LogLevel.STEP
+                )
+                val commitResult = gitHubService.commitFilesAtomically(
                     token = currentSettings.githubToken,
                     owner = currentSettings.githubOwner,
                     repo = currentSettings.githubRepo,
-                    repoPath = GitHubCompilerService.CS_PATH,
-                    content = generated.mainPageXamlCs,
-                    commitMessage = "Lumia Metro Builder: update MainPage.xaml.cs"
+                    files = mapOf(
+                        GitHubCompilerService.XAML_PATH to finalArtifacts.mainPageXaml,
+                        GitHubCompilerService.CS_PATH to finalArtifacts.mainPageXamlCs,
+                        GitHubCompilerService.MANIFEST_PATH to finalArtifacts.packageAppxManifest
+                    ),
+                    commitMessage = "Lumia Metro Builder: build $appName ($packageId)"
                 )
                 appendBuildLog(
                     "GITHUB",
-                    "Committed MainPage.xaml.cs (sha ${csCommit.commitSha.take(7)}). Triggering cloud build…",
+                    "Pushed commit ${commitResult.commitSha.take(7)} to ${commitResult.branch}.",
                     LogLevel.SUCCESS
                 )
 
-                // Step 3: Poll GitHub Actions every 10 seconds until status == "completed"
+                // Poll GitHub Actions every 10s until completed
                 _buildState.update {
                     it.copy(
                         stage = PipelineStage.BUILDING_ACTIONS,
-                        statusHeadline = "COMPILING UWP IN CLOUD"
+                        statusHeadline = "COMPILING .APPX IN CLOUD"
                     )
                 }
                 appendBuildLog(
-                    "STEP 3/4",
-                    "Polling GitHub Actions runs?per_page=1 every 10s until completed…",
+                    "COMPILE",
+                    "Polling GitHub Actions runs?per_page=1 every 10s (keeping screen awake)…",
                     LogLevel.STEP
                 )
 
@@ -272,7 +479,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                     token = currentSettings.githubToken,
                     owner = currentSettings.githubOwner,
                     repo = currentSettings.githubRepo,
-                    expectedHeadSha = csCommit.commitSha
+                    expectedHeadSha = commitResult.commitSha
                 ) { attempt, run ->
                     _buildState.update {
                         it.copy(
@@ -282,12 +489,11 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                         )
                     }
                     if (run == null) {
-                        appendBuildLog("POLL #$attempt", "Waiting for GitHub Actions workflow run to register…", LogLevel.INFO)
+                        appendBuildLog("POLL #$attempt", "Waiting for workflow run to start…", LogLevel.INFO)
                     } else {
-                        val shaShort = run.headSha.take(7)
                         appendBuildLog(
                             "POLL #$attempt",
-                            "Run #${run.id} [${run.name}] • status=${run.status} • sha=$shaShort",
+                            "Run #${run.id} [${run.name}] • status=${run.status} • sha=${run.headSha.take(7)}",
                             if (run.status == "completed") LogLevel.SUCCESS else LogLevel.INFO
                         )
                     }
@@ -295,64 +501,57 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
 
                 if (!completedRun.conclusion.equals("success", ignoreCase = true)) {
                     throw IllegalStateException(
-                        "GitHub Actions build #${completedRun.id} ended with conclusion=\"${completedRun.conclusion ?: "unknown"}\". Inspect the workflow log on GitHub."
+                        "GitHub Actions build #${completedRun.id} finished with conclusion=\"${completedRun.conclusion ?: "unknown"}\"."
                     )
                 }
 
-                appendBuildLog(
-                    "COMPILE",
-                    "Cloud MSBuild succeeded on Run #${completedRun.id}!",
-                    LogLevel.SUCCESS
-                )
+                appendBuildLog("COMPILE", "MSBuild succeeded on Run #${completedRun.id}!", LogLevel.SUCCESS)
 
-                // Step 4: Download & Extract .appx artifact
+                // Download & extract artifact, renaming to <SafeName>_ARM.appx
                 _buildState.update {
                     it.copy(
                         stage = PipelineStage.DOWNLOADING_ARTIFACT,
-                        statusHeadline = "DOWNLOADING .APPX"
+                        statusHeadline = "DOWNLOADING ${safeSuffix}_ARM.APPX"
                     )
                 }
-                appendBuildLog("STEP 4/4", "Fetching build artifacts for Run #${completedRun.id}…", LogLevel.STEP)
+                appendBuildLog("APPX", "Downloading lumia-appx-arm artifact for Run #${completedRun.id}…", LogLevel.STEP)
 
+                val promptExcerpt = state.messages.lastOrNull { it.role == ChatRole.USER }?.text ?: appName
                 val builtPkg = gitHubService.downloadAndExtractAppxArtifact(
                     token = currentSettings.githubToken,
                     owner = currentSettings.githubOwner,
                     repo = currentSettings.githubRepo,
                     runId = completedRun.id,
-                    promptExcerpt = userPrompt
+                    appName = appName,
+                    promptExcerpt = promptExcerpt
                 ) { statusText ->
                     appendBuildLog("APPX", statusText, LogLevel.INFO)
                 }
 
-                registerBuiltPackage(builtPkg)
+                registerBuiltPackageAndLoadDeploySlots(builtPkg)
 
-                val depNote = if (builtPkg.dependencyPaths.isNotEmpty()) {
-                    " + ${builtPkg.dependencyPaths.size} dependency package(s)"
-                } else {
-                    ""
-                }
                 appendBuildLog(
                     "READY",
-                    "Downloaded ${builtPkg.fileName} (${DevicePortalService.formatBytes(builtPkg.sizeBytes)})$depNote. Ready in Deploy tab!",
+                    "Ready in Deploy tab: ${builtPkg.fileName} (${DevicePortalService.formatBytes(builtPkg.sizeBytes)}) + ${builtPkg.dependencyPaths.size} dep(s).",
                     LogLevel.SUCCESS
                 )
 
                 _buildState.update {
                     it.copy(
-                        isRunning = false,
+                        isCompilingGitHub = false,
                         stage = PipelineStage.COMPLETED,
-                        statusHeadline = "BUILD READY (.APPX)",
+                        statusHeadline = "${builtPkg.fileName.uppercase()} READY",
                         lastBuiltPackage = builtPkg
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val message = e.message ?: "Unexpected error during build pipeline."
+                val message = e.message ?: "GitHub build pipeline failed."
                 appendBuildLog("ERROR", message, LogLevel.ERROR)
                 _buildState.update {
                     it.copy(
-                        isRunning = false,
+                        isCompilingGitHub = false,
                         stage = PipelineStage.FAILED,
                         statusHeadline = "BUILD FAILED",
                         errorMessage = message
@@ -362,47 +561,166 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun selectPackage(packageId: String) {
-        _deployState.update { it.copy(selectedPackageId = packageId, errorMessage = null) }
-    }
+    // === DEPLOY SLOTS & DEVICE PORTAL ===
 
-    fun deletePackage(pkg: BuiltPackage) {
-        runCatching {
-            val file = File(pkg.filePath)
-            if (file.exists()) file.delete()
-        }
-        val remaining = _deployState.value.packages.filterNot { it.id == pkg.id }
-        settingsRepo.saveBuiltPackages(remaining)
-        _deployState.update {
-            it.copy(
-                packages = remaining,
-                selectedPackageId = if (it.selectedPackageId == pkg.id) {
-                    remaining.firstOrNull()?.id
-                } else {
-                    it.selectedPackageId
-                }
+    fun addDependencySlot() {
+        _deployState.update { state ->
+            state.copy(
+                dependencySlots = state.dependencySlots + DependencySlot(
+                    id = idCounter.getAndIncrement(),
+                    file = null
+                )
             )
         }
-        appendDeployLog("LOCAL", "Removed local package ${pkg.fileName}.", LogLevel.INFO)
     }
 
-    fun importLocalAppx(uri: Uri) {
+    fun removeDependencySlot(slotId: Long) {
+        _deployState.update { state ->
+            val remaining = state.dependencySlots.filterNot { it.id == slotId }
+            state.copy(dependencySlots = remaining)
+        }
+    }
+
+    fun clearMainPackageSlot() {
+        _deployState.update { it.copy(mainPackage = null, errorMessage = null) }
+    }
+
+    fun clearCertificateSlot() {
+        _deployState.update { it.copy(certificate = null, errorMessage = null) }
+    }
+
+    fun pickMainPackageFile(uri: Uri) {
         viewModelScope.launch {
             try {
-                appendDeployLog("IMPORT", "Importing local .appx package via Storage Access Framework…", LogLevel.STEP)
-                val imported = portalService.importLocalPackage(uri)
-                registerBuiltPackage(imported)
-                appendDeployLog(
-                    "IMPORT",
-                    "Imported ${imported.fileName} (${DevicePortalService.formatBytes(imported.sizeBytes)}).",
-                    LogLevel.SUCCESS
-                )
+                val ref = portalService.importSingleSlotFile(uri, ".appx")
+                _deployState.update { it.copy(mainPackage = ref, errorMessage = null) }
+                appendDeployLog("MAIN", "Selected ${ref.fileName} (${DevicePortalService.formatBytes(ref.sizeBytes)}).", LogLevel.SUCCESS)
             } catch (e: Exception) {
-                val msg = e.message ?: "Failed to import .appx file."
+                val msg = e.message ?: "Failed to load Main .appx file."
                 appendDeployLog("ERROR", msg, LogLevel.ERROR)
                 _deployState.update { it.copy(errorMessage = msg) }
             }
         }
+    }
+
+    fun pickCertificateFile(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val ref = portalService.importSingleSlotFile(uri, ".cer")
+                _deployState.update { it.copy(certificate = ref, errorMessage = null) }
+                appendDeployLog("CERT", "Selected ${ref.fileName} (${DevicePortalService.formatBytes(ref.sizeBytes)}).", LogLevel.SUCCESS)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Failed to load .cer certificate."
+                appendDeployLog("ERROR", msg, LogLevel.ERROR)
+                _deployState.update { it.copy(errorMessage = msg) }
+            }
+        }
+    }
+
+    fun pickDependencyFile(slotId: Long, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val ref = portalService.importSingleSlotFile(uri, ".appx")
+                _deployState.update { state ->
+                    state.copy(
+                        dependencySlots = state.dependencySlots.map { slot ->
+                            if (slot.id == slotId) slot.copy(file = ref) else slot
+                        },
+                        errorMessage = null
+                    )
+                }
+                appendDeployLog("DEP", "Selected dependency ${ref.fileName}.", LogLevel.SUCCESS)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Failed to load dependency .appx."
+                appendDeployLog("ERROR", msg, LogLevel.ERROR)
+                _deployState.update { it.copy(errorMessage = msg) }
+            }
+        }
+    }
+
+    fun importLocalZipOrAppx(uri: Uri) {
+        viewModelScope.launch {
+            try {
+                appendDeployLog("IMPORT", "Inspecting selected local .zip / .appx…", LogLevel.STEP)
+                val bundle = portalService.importLocalZipOrAppx(uri)
+
+                _deployState.update { state ->
+                    val newDepSlots = if (bundle.dependencies.isNotEmpty()) {
+                        bundle.dependencies.map { depRef ->
+                            DependencySlot(id = idCounter.getAndIncrement(), file = depRef)
+                        }
+                    } else if (state.dependencySlots.isEmpty()) {
+                        listOf(DependencySlot(id = idCounter.getAndIncrement(), file = null))
+                    } else {
+                        state.dependencySlots
+                    }
+
+                    state.copy(
+                        mainPackage = bundle.mainPackage ?: state.mainPackage,
+                        certificate = bundle.certificate ?: state.certificate,
+                        dependencySlots = newDepSlots,
+                        errorMessage = null
+                    )
+                }
+
+                val summary = buildList {
+                    bundle.mainPackage?.let { add("Main: ${it.fileName}") }
+                    bundle.certificate?.let { add("Cert: ${it.fileName}") }
+                    if (bundle.dependencies.isNotEmpty()) add("${bundle.dependencies.size} dep(s) auto-filled")
+                }.joinToString(" • ").ifBlank { "No .appx/.cer files found in archive" }
+
+                appendDeployLog("IMPORT", "${bundle.sourceLabel} → $summary", LogLevel.SUCCESS)
+            } catch (e: Exception) {
+                val msg = e.message ?: "Failed to import local .zip / .appx."
+                appendDeployLog("ERROR", msg, LogLevel.ERROR)
+                _deployState.update { it.copy(errorMessage = msg) }
+            }
+        }
+    }
+
+    fun loadRecentBuildIntoSlots(pkg: BuiltPackage) {
+        val mainFile = File(pkg.filePath)
+        if (!mainFile.exists()) {
+            _deployState.update { it.copy(errorMessage = "Local file missing: ${pkg.fileName}") }
+            return
+        }
+        val mainRef = DeployFileRef(pkg.fileName, pkg.filePath, mainFile.length())
+        val certRef = pkg.certificatePath?.let { path ->
+            val f = File(path)
+            if (f.exists()) DeployFileRef(f.name, f.absolutePath, f.length()) else null
+        }
+        val depSlots = pkg.dependencyPaths.mapNotNull { path ->
+            val f = File(path)
+            if (f.exists()) DependencySlot(idCounter.getAndIncrement(), DeployFileRef(f.name, f.absolutePath, f.length())) else null
+        }.ifEmpty {
+            listOf(DependencySlot(id = idCounter.getAndIncrement(), file = null))
+        }
+
+        _deployState.update {
+            it.copy(
+                mainPackage = mainRef,
+                certificate = certRef,
+                dependencySlots = depSlots,
+                errorMessage = null
+            )
+        }
+        appendDeployLog("SLOTS", "Loaded ${pkg.fileName} (+ ${pkg.dependencyPaths.size} deps) into Deploy slots.", LogLevel.INFO)
+    }
+
+    fun deleteRecentBuild(pkg: BuiltPackage) {
+        runCatching {
+            val f = File(pkg.filePath)
+            if (f.exists()) f.delete()
+        }
+        val remaining = _deployState.value.recentBuilds.filterNot { it.id == pkg.id }
+        settingsRepo.saveBuiltPackages(remaining)
+        _deployState.update { state ->
+            state.copy(
+                recentBuilds = remaining,
+                mainPackage = if (state.mainPackage?.filePath == pkg.filePath) null else state.mainPackage
+            )
+        }
+        appendDeployLog("LOCAL", "Removed cached build ${pkg.fileName}.", LogLevel.INFO)
     }
 
     fun testLumiaConnection() {
@@ -478,15 +796,19 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun installSelectedPackage() {
+    fun installActiveSlots() {
         if (_deployState.value.isBusy) return
-        val pkg = _deployState.value.selectedPackage
-        if (pkg == null) {
-            _deployState.update { it.copy(errorMessage = "Select or import an .appx package first.") }
+        val state = _deployState.value
+        val mainPkg = state.mainPackage
+        if (mainPkg == null) {
+            _deployState.update { it.copy(errorMessage = "Select or import a Main .appx package first.") }
             return
         }
 
+        val deps = state.dependencySlots.mapNotNull { it.file }
+        val cert = state.certificate
         val currentSettings = _settings.value
+
         activeDeployJob?.cancel()
         activeDeployJob = viewModelScope.launch {
             _deployState.update {
@@ -497,14 +819,22 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                     errorMessage = null
                 )
             }
-            appendDeployLog("DEPLOY", "Starting Wi-Fi sideload of ${pkg.fileName}…", LogLevel.STEP)
+            appendDeployLog(
+                "DEPLOY",
+                "Uploading ${mainPkg.fileName}" +
+                    (if (cert != null) " + ${cert.fileName}" else "") +
+                    (if (deps.isNotEmpty()) " + ${deps.size} dep(s)" else "") + "…",
+                LogLevel.STEP
+            )
 
             try {
-                portalService.installPackage(
+                portalService.installPackageBundle(
                     portalUrl = currentSettings.devicePortalUrl,
                     username = currentSettings.devicePortalUsername,
                     password = currentSettings.devicePortalPassword,
-                    pkg = pkg,
+                    mainPackage = mainPkg,
+                    certificate = cert,
+                    dependencies = deps,
                     onUploadProgress = { progress ->
                         _deployState.update {
                             it.copy(
@@ -517,7 +847,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                         appendDeployLog("PORTAL", status, LogLevel.INFO)
                     }
                 )
-                appendDeployLog("INSTALLED", "${pkg.fileName} deployed to Lumia!", LogLevel.SUCCESS)
+                appendDeployLog("INSTALLED", "${mainPkg.fileName} deployed to Lumia!", LogLevel.SUCCESS)
                 _deployState.update {
                     it.copy(
                         isBusy = false,
@@ -560,61 +890,76 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    private fun registerBuiltPackage(pkg: BuiltPackage) {
-        val current = _deployState.value.packages.filterNot { it.id == pkg.id }
+    private fun registerBuiltPackageAndLoadDeploySlots(pkg: BuiltPackage) {
+        val current = _deployState.value.recentBuilds.filterNot { it.id == pkg.id }
         val updated = listOf(pkg) + current
         settingsRepo.saveBuiltPackages(updated)
+
+        val mainRef = DeployFileRef(pkg.fileName, pkg.filePath, pkg.sizeBytes)
+        val certRef = pkg.certificatePath?.let { path ->
+            val f = File(path)
+            if (f.exists()) DeployFileRef(f.name, f.absolutePath, f.length()) else null
+        }
+        val depSlots = pkg.dependencyPaths.mapNotNull { path ->
+            val f = File(path)
+            if (f.exists()) DependencySlot(idCounter.getAndIncrement(), DeployFileRef(f.name, f.absolutePath, f.length())) else null
+        }.ifEmpty {
+            listOf(DependencySlot(id = idCounter.getAndIncrement(), file = null))
+        }
+
         _deployState.update {
             it.copy(
-                packages = updated,
-                selectedPackageId = pkg.id
+                mainPackage = mainRef,
+                certificate = certRef,
+                dependencySlots = depSlots,
+                recentBuilds = updated,
+                errorMessage = null
             )
         }
     }
 
     private fun appendBuildLog(stageTag: String, message: String, level: LogLevel) {
         val entry = LogEntry(
-            id = logIdCounter.getAndIncrement(),
+            id = idCounter.getAndIncrement(),
             timestamp = timeFormat.format(Date()),
             stageTag = stageTag,
             message = message,
             level = level
         )
-        _buildState.update { it.copy(logs = (it.logs + entry).takeLast(120)) }
+        _buildState.update { it.copy(logs = (it.logs + entry).takeLast(140)) }
     }
 
     private fun appendDeployLog(stageTag: String, message: String, level: LogLevel) {
         val entry = LogEntry(
-            id = logIdCounter.getAndIncrement(),
+            id = idCounter.getAndIncrement(),
             timestamp = timeFormat.format(Date()),
             stageTag = stageTag,
             message = message,
             level = level
         )
-        _deployState.update { it.copy(logs = (it.logs + entry).takeLast(120)) }
+        _deployState.update { it.copy(logs = (it.logs + entry).takeLast(140)) }
     }
 
     companion object {
         val PRESET_HERE_OSM_POWER_SAVING = """
-Build a Windows 10 Mobile dark Metro navigation app combining HERE Maps and OpenStreetMap (OSM) offline tile caching with extreme OLED power-saving modes for Lumia phones:
-- Pure #000000 OLED dark Metro UI with #1A1A1A tiles, #0078D7 accent, and sharp 0px corners.
-- Map Provider switch: HERE Maps Dark/Raster tiles (using configured HERE API key when present) vs OpenStreetMap tiles, rendered inside a responsive WebView with touch pan/zoom and dark OLED CSS filter.
-- Offline Tile Cache mode: cache fetched map tiles locally in ApplicationData.Current.LocalFolder so areas remain viewable without cellular/Wi-Fi, plus a Cache Current View button and cached tile counter.
-- GPS Location via Windows.Devices.Geolocation.Geolocator showing live latitude, longitude, speed (km/h), and accuracy with safe permission error handling.
-- Power Saving Panel: Eco Mode toggle (reduces GPS polling interval to 15s and dims overlay chrome), Pure Black Compass/HUD Mode (hides map tiles to save OLED battery while keeping live GPS heading/coordinates), and Keep Screen Awake toggle.
+Build a complete, working Windows Phone dark Metro navigation app combining HERE Maps and OpenStreetMap (OSM) offline tile caching with extreme OLED power-saving modes for Lumia phones:
+- Pure #000000 OLED dark Metro UI with #1A1A1A tiles, #00ABA9 Lumia Teal & #0078D7 Cobalt accents, Segoe WP/Segoe UI typography, and sharp 0px corners.
+- Interactive HTML5 Canvas slippy-tile map with touch drag pan and +/- zoom buttons supporting OpenStreetMap tiles and HERE Maps Dark/Raster tiles (using the configured HERE API key when present).
+- Offline Tile Cache mode: cache viewed tiles locally via localStorage & LumiaBridge.saveFile so areas work without internet, with a Cache Current Area button and cached tile counter.
+- Live GPS via window.LumiaBridge.getLocation("onLumiaLocation") displaying latitude, longitude, accuracy, and speed (km/h), plus voice readout via window.LumiaBridge.speak(...) and tactile button feedback via window.LumiaBridge.vibrate(40).
+- Power Saving Pivot tab: Eco Mode toggle (reduces GPS polling to 15s and dims chrome), Pure Black OLED HUD Mode (hides map tiles to save battery while showing live coordinates & compass heading), and Vibration Haptics toggle wired to LumiaBridge.setHaptics.
         """.trimIndent()
 
         val PRESET_LUMIA_TELEMETRY = """
-Build a Windows 10 Mobile dark Metro System & Battery Telemetry Hub for Lumia:
-- Live battery charge percentage, status, and power supply report using Windows.Devices.Power.Battery.AggregateBattery.
-- Network connectivity status and profile name via Windows.Networking.Connectivity.NetworkInformation.
-- Real-time clock, uptime counter, and manual refresh tile with OLED pure black #000000 layout and #0078D7 Metro accents.
+Build a complete Windows Phone dark Metro System & Sensor Telemetry Hub for Lumia:
+- Pivot tabs: "telemetry", "compass", and "settings".
+- Live GPS coordinates, speed, accuracy via window.LumiaBridge.getLocation, voice telemetry readout via window.LumiaBridge.speak, haptic test pulses via window.LumiaBridge.vibrate, local session log saved via window.LumiaBridge.saveFile/loadFile, and Vibration Haptics toggle.
         """.trimIndent()
 
         val PRESET_METRO_NOTES = """
-Build a fast Windows 10 Mobile dark Metro Notes & Scratchpad app:
-- Create, edit, and delete local notes stored in ApplicationData.Current.LocalFolder as JSON.
-- Two-pane Pivot layout ("notes" list and "editor"), instant search filter, word/character counter, and sharp 0px Metro dark #000000 / #0078D7 styling.
+Build a fast Windows Phone dark Metro Notes & Voice Scratchpad app:
+- Pivot tabs: "notes", "editor", and "settings".
+- Create, edit, search, and delete notes persisted locally via window.LumiaBridge.saveFile("notes.json", ...) and loadFile, read active note aloud via window.LumiaBridge.speak, haptic save feedback via window.LumiaBridge.vibrate, and Vibration Haptics toggle in Settings.
         """.trimIndent()
     }
 }

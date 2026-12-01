@@ -3,8 +3,11 @@ package com.example
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.SettingsRepository
+import com.example.data.UwpShellTemplates
+import com.example.model.AppIdentityHelper
 import com.example.model.AppSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -48,5 +51,15 @@ class ExampleRobolectricTest {
         assertEquals("gemini-3.8-flash", reloaded.geminiModel)
         assertEquals("github_pat_test", reloaded.githubToken)
         assertEquals("here_key", reloaded.hereMapsApiKey)
+    }
+
+    @Test
+    fun `package identity and manifest patching isolate app names`() {
+        assertEquals("HEREMaps", AppIdentityHelper.toSafePackageSuffix("HERE Maps"))
+        val patched = UwpShellTemplates.patchPackageAppxManifest(null, "HERE Maps")
+        assertTrue(patched.contains("Name=\"LumiaBuilder.HEREMaps\""))
+        assertTrue(patched.contains("<DisplayName>HERE Maps</DisplayName>"))
+        assertTrue(patched.contains("DisplayName=\"HERE Maps\""))
+        assertTrue(patched.contains("ShortName=\"HERE Maps\""))
     }
 }

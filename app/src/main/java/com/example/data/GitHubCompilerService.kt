@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.util.Base64
+import com.example.model.AppIdentityHelper
 import com.example.model.BuiltPackage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -11,6 +12,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -21,8 +23,9 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 data class GitHubCommitResult(
-    val path: String,
-    val commitSha: String
+    val commitSha: String,
+    val branch: String,
+    val filesCommitted: List<String>
 )
 
 data class WorkflowRunSummary(
@@ -53,74 +56,142 @@ class GitHubCompilerService(private val context: Context) {
         .readTimeout(180, TimeUnit.SECONDS)
         .build()
 
-    suspend fun detectTemplateNamespace(
-        token: String,
-        owner: String,
-        repo: String
-    ): String = withContext(Dispatchers.IO) {
-        val url = "$GITHUB_API/repos/${encodePathSegment(owner)}/${encodePathSegment(repo)}/contents/$XAML_PATH"
-        val request = baseRequest(url, token).get().build()
-        try {
-            apiClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext DEFAULT_UWP_NAMESPACE
-                val json = JSONObject(response.body?.string().orEmpty())
-                val contentB64 = json.optString("content", "").replace("\n", "").replace("\r", "")
-                if (contentB64.isBlank()) return@withContext DEFAULT_UWP_NAMESPACE
-                val decoded = String(Base64.decode(contentB64, Base64.DEFAULT), StandardCharsets.UTF_8)
-                val regex = Regex("""x:Class\s*=\s*"([A-Za-z_][A-Za-z0-9_.]*)\.MainPage"""")
-                val match = regex.find(decoded)
-                match?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: DEFAULT_UWP_NAMESPACE
-            }
-        } catch (_: Exception) {
-            DEFAULT_UWP_NAMESPACE
-        }
-    }
-
-    suspend fun commitFile(
+    suspend fun fetchTextFileIfExists(
         token: String,
         owner: String,
         repo: String,
-        repoPath: String,
-        content: String,
-        commitMessage: String
-    ): GitHubCommitResult = withContext(Dispatchers.IO) {
+        repoPath: String
+    ): String? = withContext(Dispatchers.IO) {
         val cleanOwner = encodePathSegment(owner.trim())
         val cleanRepo = encodePathSegment(repo.trim())
         val encodedPath = repoPath.split("/").joinToString("/") { encodePathSegment(it) }
         val url = "$GITHUB_API/repos/$cleanOwner/$cleanRepo/contents/$encodedPath"
+        val request = baseRequest(url, token).get().build()
+        try {
+            apiClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@withContext null
+                val json = JSONObject(response.body?.string().orEmpty())
+                val contentB64 = json.optString("content", "").replace("\n", "").replace("\r", "")
+                if (contentB64.isBlank()) return@withContext null
+                String(Base64.decode(contentB64, Base64.DEFAULT), StandardCharsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
-        // Step 1: GET current SHA (null if file does not exist yet)
-        val currentSha = fetchExistingFileSha(url, token)
+    /**
+     * Atomically commits MainPage.xaml, MainPage.xaml.cs, and Package.appxmanifest in ONE GitHub commit
+     * via the Git Data API so GitHub Actions triggers a single clean build with all 3 files in sync.
+     */
+    suspend fun commitFilesAtomically(
+        token: String,
+        owner: String,
+        repo: String,
+        files: Map<String, String>,
+        commitMessage: String
+    ): GitHubCommitResult = withContext(Dispatchers.IO) {
+        val cleanOwner = encodePathSegment(owner.trim())
+        val cleanRepo = encodePathSegment(repo.trim())
+        val repoBase = "$GITHUB_API/repos/$cleanOwner/$cleanRepo"
 
-        // Step 2: PUT Base64 content
-        val base64Content = Base64.encodeToString(
-            content.toByteArray(StandardCharsets.UTF_8),
-            Base64.NO_WRAP
-        )
+        // 1. Discover default branch
+        val defaultBranch = apiClient.newCall(baseRequest(repoBase, token).get().build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub repo lookup failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
+            }
+            JSONObject(body).optString("default_branch", "main").ifBlank { "main" }
+        }
 
-        val payload = JSONObject().apply {
+        // 2. Get current HEAD commit SHA on default branch
+        val refUrl = "$repoBase/git/ref/heads/${encodePathSegment(defaultBranch)}"
+        val headCommitSha = apiClient.newCall(baseRequest(refUrl, token).get().build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub ref lookup failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
+            }
+            JSONObject(body).getJSONObject("object").getString("sha")
+        }
+
+        // 3. Get base tree SHA from HEAD commit
+        val commitUrl = "$repoBase/git/commits/$headCommitSha"
+        val baseTreeSha = apiClient.newCall(baseRequest(commitUrl, token).get().build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub commit lookup failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
+            }
+            JSONObject(body).getJSONObject("tree").getString("sha")
+        }
+
+        // 4. Create new tree containing all updated files
+        val treeEntries = JSONArray()
+        files.forEach { (path, content) ->
+            treeEntries.put(
+                JSONObject().apply {
+                    put("path", path)
+                    put("mode", "100644")
+                    put("type", "blob")
+                    put("content", content)
+                }
+            )
+        }
+        val treePayload = JSONObject().apply {
+            put("base_tree", baseTreeSha)
+            put("tree", treeEntries)
+        }
+        val newTreeSha = apiClient.newCall(
+            baseRequest("$repoBase/git/trees", token)
+                .post(treePayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        ).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub tree creation failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
+            }
+            JSONObject(body).getString("sha")
+        }
+
+        // 5. Create single commit referencing the new tree
+        val newCommitPayload = JSONObject().apply {
             put("message", commitMessage)
-            put("content", base64Content)
-            if (currentSha != null) {
-                put("sha", currentSha)
+            put("tree", newTreeSha)
+            put("parents", JSONArray().put(headCommitSha))
+        }
+        val newCommitSha = apiClient.newCall(
+            baseRequest("$repoBase/git/commits", token)
+                .post(newCommitPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        ).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub commit creation failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
+            }
+            JSONObject(body).getString("sha")
+        }
+
+        // 6. Fast-forward branch ref to the new commit
+        val patchRefPayload = JSONObject().apply {
+            put("sha", newCommitSha)
+            put("force", false)
+        }
+        val patchRefUrl = "$repoBase/git/refs/heads/${encodePathSegment(defaultBranch)}"
+        apiClient.newCall(
+            baseRequest(patchRefUrl, token)
+                .patch(patchRefPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        ).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("GitHub branch update failed (HTTP ${resp.code}): ${extractGitHubMessage(body)}")
             }
         }
 
-        val putRequest = baseRequest(url, token)
-            .put(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-
-        apiClient.newCall(putRequest).execute().use { response ->
-            val bodyString = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException(
-                    "GitHub PUT $repoPath failed (HTTP ${response.code}): ${extractGitHubMessage(bodyString)}"
-                )
-            }
-            val json = JSONObject(bodyString)
-            val commitSha = json.optJSONObject("commit")?.optString("sha", "").orEmpty()
-            GitHubCommitResult(path = repoPath, commitSha = commitSha)
-        }
+        GitHubCommitResult(
+            commitSha = newCommitSha,
+            branch = defaultBranch,
+            filesCommitted = files.keys.toList()
+        )
     }
 
     suspend fun pollLatestWorkflowUntilCompleted(
@@ -134,7 +205,6 @@ class GitHubCompilerService(private val context: Context) {
         val cleanRepo = encodePathSegment(repo.trim())
         val url = "$GITHUB_API/repos/$cleanOwner/$cleanRepo/actions/runs?per_page=1"
 
-        // Brief initial grace period so GitHub Actions registers the push event
         delay(3_500L)
 
         var attempt = 0
@@ -154,7 +224,6 @@ class GitHubCompilerService(private val context: Context) {
 
                 onPollUpdate(attempt, run)
 
-                // Wait for the newly triggered run if previous run is already completed
                 if (run.status.equals("completed", ignoreCase = true) &&
                     (matchedRunSeen || attempt >= 3)
                 ) {
@@ -175,6 +244,7 @@ class GitHubCompilerService(private val context: Context) {
         owner: String,
         repo: String,
         runId: Long,
+        appName: String,
         promptExcerpt: String,
         onStatus: (String) -> Unit
     ): BuiltPackage = withContext(Dispatchers.IO) {
@@ -197,24 +267,37 @@ class GitHubCompilerService(private val context: Context) {
             }
 
             var selected: JSONObject? = null
+            // First priority: exact lumia-appx-arm artifact
             for (i in 0 until artifacts.length()) {
                 val candidate = artifacts.getJSONObject(i)
                 if (candidate.optBoolean("expired", false)) continue
                 val name = candidate.optString("name", "")
-                if (name.contains("appx", ignoreCase = true) ||
-                    name.contains("uwp", ignoreCase = true) ||
-                    name.contains("lumia", ignoreCase = true) ||
-                    name.contains("package", ignoreCase = true) ||
-                    name.contains("arm", ignoreCase = true)
-                ) {
+                if (name.equals("lumia-appx-arm", ignoreCase = true)) {
                     selected = candidate
                     break
                 }
-                if (selected == null) selected = candidate
+            }
+            // Fallback priority: any appx / uwp / lumia / arm artifact
+            if (selected == null) {
+                for (i in 0 until artifacts.length()) {
+                    val candidate = artifacts.getJSONObject(i)
+                    if (candidate.optBoolean("expired", false)) continue
+                    val name = candidate.optString("name", "")
+                    if (name.contains("appx", ignoreCase = true) ||
+                        name.contains("uwp", ignoreCase = true) ||
+                        name.contains("lumia", ignoreCase = true) ||
+                        name.contains("package", ignoreCase = true) ||
+                        name.contains("arm", ignoreCase = true)
+                    ) {
+                        selected = candidate
+                        break
+                    }
+                    if (selected == null) selected = candidate
+                }
             }
 
             val chosen = selected ?: throw IOException("All artifacts for run #$runId are expired.")
-            val name = chosen.optString("name", "uwp-artifact")
+            val name = chosen.optString("name", "lumia-appx-arm")
             val archiveUrl = chosen.optString("archive_download_url", "")
             if (archiveUrl.isBlank()) {
                 throw IOException("Artifact \"$name\" has no archive_download_url.")
@@ -236,7 +319,8 @@ class GitHubCompilerService(private val context: Context) {
 
         val appxCandidates = extractedFiles.filter { file ->
             val lower = file.name.lowercase()
-            lower.endsWith(".appx") || lower.endsWith(".appxbundle") || lower.endsWith(".msix") || lower.endsWith(".msixbundle")
+            lower.endsWith(".appx") || lower.endsWith(".appxbundle") ||
+                lower.endsWith(".msix") || lower.endsWith(".msixbundle")
         }
 
         if (appxCandidates.isEmpty()) {
@@ -245,8 +329,7 @@ class GitHubCompilerService(private val context: Context) {
             )
         }
 
-        // Prefer main bundle/appx outside Dependencies/ folder
-        val mainPackage = appxCandidates
+        val rawMainPackage = appxCandidates
             .filterNot { it.path.contains("dependencies", ignoreCase = true) }
             .sortedWith(
                 compareByDescending<File> { it.name.endsWith(".appxbundle", ignoreCase = true) }
@@ -255,41 +338,61 @@ class GitHubCompilerService(private val context: Context) {
             .firstOrNull()
             ?: appxCandidates.maxByOrNull { it.length() }!!
 
-        val dependencies = appxCandidates.filter { file ->
-            file.canonicalPath != mainPackage.canonicalPath &&
-                (file.path.contains("dependencies", ignoreCase = true) ||
-                    file.path.contains("arm", ignoreCase = true))
+        // Rename extracted main package locally to <SafeName>_ARM.appx (or .appxbundle)
+        val safeName = AppIdentityHelper.toSafePackageSuffix(appName)
+        val ext = if (rawMainPackage.name.endsWith(".appxbundle", ignoreCase = true)) {
+            ".appxbundle"
+        } else {
+            ".appx"
+        }
+        val renamedFileName = "${safeName}_ARM$ext"
+        val renamedTarget = File(runDir, renamedFileName)
+        val finalMainPackage = if (rawMainPackage.canonicalPath != renamedTarget.canonicalPath) {
+            if (renamedTarget.exists()) renamedTarget.delete()
+            if (rawMainPackage.renameTo(renamedTarget)) {
+                renamedTarget
+            } else {
+                rawMainPackage.copyTo(renamedTarget, overwrite = true)
+                rawMainPackage.delete()
+                renamedTarget
+            }
+        } else {
+            rawMainPackage
+        }
+
+        // Prefer Dependencies/arm/ first, else all .appx inside Dependencies/
+        val armDeps = appxCandidates.filter { file ->
+            file.canonicalPath != rawMainPackage.canonicalPath &&
+                file.canonicalPath != finalMainPackage.canonicalPath &&
+                (file.path.contains("dependencies/arm/", ignoreCase = true) ||
+                    file.path.contains("dependencies\\arm\\", ignoreCase = true))
+        }
+        val allDeps = if (armDeps.isNotEmpty()) {
+            armDeps
+        } else {
+            appxCandidates.filter { file ->
+                file.canonicalPath != rawMainPackage.canonicalPath &&
+                    file.canonicalPath != finalMainPackage.canonicalPath &&
+                    file.path.contains("dependencies", ignoreCase = true)
+            }
         }.map { it.absolutePath }
 
         val certFile = extractedFiles.firstOrNull { it.name.endsWith(".cer", ignoreCase = true) }
 
+        onStatus("Renamed package to ${finalMainPackage.name} (${allDeps.size} dependencies).")
+
         BuiltPackage(
-            id = "run_${runId}_${mainPackage.name}",
-            fileName = mainPackage.name,
-            filePath = mainPackage.absolutePath,
-            sizeBytes = mainPackage.length(),
+            id = "run_${runId}_${finalMainPackage.name}",
+            fileName = finalMainPackage.name,
+            filePath = finalMainPackage.absolutePath,
+            sizeBytes = finalMainPackage.length(),
             createdAtMillis = System.currentTimeMillis(),
             runId = runId,
-            promptExcerpt = promptExcerpt.trim().take(100),
-            dependencyPaths = dependencies,
+            promptExcerpt = "$appName — ${promptExcerpt.trim().take(80)}",
+            dependencyPaths = allDeps,
             certificatePath = certFile?.absolutePath,
             isImported = false
         )
-    }
-
-    private fun fetchExistingFileSha(url: String, token: String): String? {
-        val getRequest = baseRequest(url, token).get().build()
-        apiClient.newCall(getRequest).execute().use { response ->
-            if (response.code == 404) return null
-            val bodyString = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IOException(
-                    "GitHub GET file SHA failed (HTTP ${response.code}): ${extractGitHubMessage(bodyString)}"
-                )
-            }
-            val json = JSONObject(bodyString)
-            return json.optString("sha", "").takeIf { it.isNotBlank() }
-        }
     }
 
     private fun fetchLatestRun(url: String, token: String): WorkflowRunSummary? {
@@ -423,10 +526,10 @@ class GitHubCompilerService(private val context: Context) {
         private const val USER_AGENT = "Lumia-Metro-Builder-Android"
         const val XAML_PATH = "uwp-template/MainPage.xaml"
         const val CS_PATH = "uwp-template/MainPage.xaml.cs"
-        private const val DEFAULT_UWP_NAMESPACE = "LumiaApp"
+        const val MANIFEST_PATH = "uwp-template/Package.appxmanifest"
         private const val POLL_INTERVAL_MS = 10_000L
-        private const val MAX_POLL_ATTEMPTS = 60 // Up to 10 minutes
-        private const val MAX_EXTRACT_BYTES = 250L * 1024L * 1024L // 250 MB safety cap
+        private const val MAX_POLL_ATTEMPTS = 60
+        private const val MAX_EXTRACT_BYTES = 250L * 1024L * 1024L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }
