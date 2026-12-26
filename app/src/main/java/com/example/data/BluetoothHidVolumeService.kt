@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHidDevice
+import android.bluetooth.BluetoothHidDeviceAppQosSettings
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -24,9 +25,9 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
- * Turns the Android phone into a standard Bluetooth HID Consumer Control remote
- * (Volume Up, Volume Down, Mute, Play/Pause) so Windows 10 Mobile on Lumia 930
- * updates its native on-screen volume bar immediately with zero companion app.
+ * Turns the Android phone into a standard Bluetooth HID Keyboard + Consumer Control remote
+ * (Report ID 1: Boot Keyboard for Windows 10 Mobile HID Host compatibility;
+ *  Report ID 2: Consumer Control for Volume Up, Volume Down, Mute, Play/Pause).
  */
 class BluetoothHidVolumeService(private val context: Context) {
 
@@ -48,8 +49,6 @@ class BluetoothHidVolumeService(private val context: Context) {
         get() = bluetoothManager?.adapter
 
     private val callbackExecutor = Executors.newSingleThreadScheduledExecutor()
-    @Volatile
-    private var connectTimeoutTask: ScheduledFuture<*>? = null
     private val sendMutex = Mutex()
 
     @Volatile
@@ -66,6 +65,9 @@ class BluetoothHidVolumeService(private val context: Context) {
 
     @Volatile
     private var pendingConnectAddress: String? = null
+
+    @Volatile
+    private var connectTimeoutTask: ScheduledFuture<*>? = null
 
     private var listener: Listener? = null
 
@@ -123,7 +125,10 @@ class BluetoothHidVolumeService(private val context: Context) {
         val proxy = hidDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             if (proxy == null) {
-                runCatching { adapter.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE) }
+                val ok = runCatching {
+                    adapter.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
+                }.getOrDefault(false)
+                listener?.onLog("BT-HID", "getProfileProxy(HID_DEVICE) -> $ok")
             } else if (!isAppRegistered && !isRegistering) {
                 registerHidApp(proxy)
             }
@@ -149,11 +154,11 @@ class BluetoothHidVolumeService(private val context: Context) {
                 )
                 listener?.onLog(
                     "BT-HID",
-                    "Connection to $targetLabel timed out (10s). Unpair Pixel on Lumia, tap REFRESH here, then pair from Lumia Bluetooth settings.",
+                    "Timeout (12s) connecting to $targetLabel. Check: proxy=${hidDevice != null}, registered=$isAppRegistered. Unpair on both phones, tap PAIR AS HID REMOTE, then pair from Lumia Bluetooth.",
                     isError = true
                 )
             }
-        }, 10L, TimeUnit.SECONDS)
+        }, 12L, TimeUnit.SECONDS)
     }
 
     @SuppressLint("MissingPermission")
@@ -163,12 +168,12 @@ class BluetoothHidVolumeService(private val context: Context) {
             return
         }
         if (!hasConnectPermission()) {
-            listener?.onLog("BT-HID", "Bluetooth permission not granted yet.", isError = true)
+            listener?.onLog("BT-HID", "BLUETOOTH_CONNECT permission not granted.", isError = true)
             return
         }
         val adapter = bluetoothAdapter
         if (adapter == null || !adapter.isEnabled) {
-            listener?.onLog("BT-HID", "Turn ON Bluetooth on your phone first.", isError = true)
+            listener?.onLog("BT-HID", "Bluetooth adapter is OFF.", isError = true)
             return
         }
 
@@ -183,14 +188,17 @@ class BluetoothHidVolumeService(private val context: Context) {
             connectedDeviceAddress = address,
             statusText = "CONNECTING TO $targetLabel…"
         )
-        listener?.onLog("BT-HID", "Connecting HID volume remote to $targetLabel ($address)…")
+        listener?.onLog(
+            "BT-HID",
+            "Connect requested -> $targetLabel ($address) [proxy=${hidDevice != null}, registered=$isAppRegistered, registering=$isRegistering]"
+        )
         scheduleConnectTimeout(targetLabel, address)
 
         val proxy = hidDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && isAppRegistered) {
             initiateHidConnect(proxy, address)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && isRegistering) {
-            listener?.onLog("BT-HID", "Waiting for HID registration to finish…")
+            listener?.onLog("BT-HID", "Waiting for in-flight HID registration callback…")
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null) {
             registerHidApp(proxy)
         } else {
@@ -199,7 +207,9 @@ class BluetoothHidVolumeService(private val context: Context) {
             } else {
                 false
             }
+            listener?.onLog("BT-HID", "getProfileProxy(HID_DEVICE) -> $ok")
             if (!ok) {
+                cancelConnectTimeout()
                 pendingConnectAddress = null
                 listener?.onConnectionStateChanged(
                     isConnected = false,
@@ -220,7 +230,8 @@ class BluetoothHidVolumeService(private val context: Context) {
         val proxy = hidDevice
         val device = connectedDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && device != null && hasConnectPermission()) {
-            runCatching { proxy.disconnect(device) }
+            val ok = runCatching { proxy.disconnect(device) }.getOrDefault(false)
+            listener?.onLog("BT-HID", "hid.disconnect(${device.address}) -> $ok")
         }
         connectedDevice = null
         listener?.onConnectionStateChanged(
@@ -230,7 +241,6 @@ class BluetoothHidVolumeService(private val context: Context) {
             connectedDeviceAddress = null,
             statusText = "DISCONNECTED"
         )
-        listener?.onLog("BT-HID", "Disconnected Bluetooth HID remote.")
     }
 
     @SuppressLint("MissingPermission")
@@ -246,7 +256,7 @@ class BluetoothHidVolumeService(private val context: Context) {
                     runCatching { proxy.unregisterApp() }
                 }
             }
-            if (adapter != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (adapter != null) {
                 runCatching { adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, proxy) }
             }
         }
@@ -293,6 +303,7 @@ class BluetoothHidVolumeService(private val context: Context) {
                 }
                 if (!downOk || !upOk) {
                     allOk = false
+                    listener?.onLog("BT-HID", "sendReport(id=2, mask=$mask) -> down=$downOk, up=$upOk", isError = true)
                 }
                 if (count > 1) {
                     delay(22L)
@@ -305,6 +316,7 @@ class BluetoothHidVolumeService(private val context: Context) {
     @SuppressLint("MissingPermission")
     private val serviceListener = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+            listener?.onLog("BT-HID", "onServiceConnected(profile=$profile, isHid=${proxy is BluetoothHidDevice})")
             if (profile == BluetoothProfile.HID_DEVICE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val hid = proxy as? BluetoothHidDevice ?: return
                 hidDevice = hid
@@ -313,10 +325,11 @@ class BluetoothHidVolumeService(private val context: Context) {
         }
 
         override fun onServiceDisconnected(profile: Int) {
+            listener?.onLog("BT-HID", "onServiceDisconnected(profile=$profile)", isError = true)
             if (profile == BluetoothProfile.HID_DEVICE) {
                 hidDevice = null
                 isAppRegistered = false
-        isRegistering = false
+                isRegistering = false
                 connectedDevice = null
                 listener?.onConnectionStateChanged(
                     isConnected = false,
@@ -337,16 +350,26 @@ class BluetoothHidVolumeService(private val context: Context) {
         isRegistering = true
         val sdpSettings = BluetoothHidDeviceAppSdpSettings(
             "Lumia Metro Remote",
-            "Volume & Media HID Controller",
+            "Keyboard & Volume HID Remote",
             "Lumia Metro Builder",
-            BluetoothHidDevice.SUBCLASS1_NONE,
+            BluetoothHidDevice.SUBCLASS1_KEYBOARD,
             HID_REPORT_DESCRIPTOR
         )
+        val qos = BluetoothHidDeviceAppQosSettings(
+            BluetoothHidDeviceAppQosSettings.SERVICE_BEST_EFFORT,
+            800,
+            9,
+            0,
+            11250,
+            BluetoothHidDeviceAppQosSettings.MAX
+        )
         val registered = runCatching {
-            hid.registerApp(sdpSettings, null, null, callbackExecutor, createHidCallback())
+            hid.registerApp(sdpSettings, null, qos, callbackExecutor, createHidCallback())
         }.getOrDefault(false)
+        listener?.onLog("BT-HID", "registerApp(SUBCLASS1_KEYBOARD, desc=${HID_REPORT_DESCRIPTOR.size}B) -> $registered")
         if (!registered) {
             if (retryAfterUnregister) {
+                listener?.onLog("BT-HID", "Clearing stale HID registration & retrying in 400ms…")
                 runCatching { hid.unregisterApp() }
                 callbackExecutor.schedule({
                     isRegistering = false
@@ -366,7 +389,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             )
             listener?.onLog(
                 "BT-HID",
-                "Failed to register Bluetooth HID remote. Close any other Bluetooth remote app and retry.",
+                "registerApp() returned false twice. Close any other Bluetooth keyboard/remote app and retry.",
                 isError = true
             )
         }
@@ -378,6 +401,7 @@ class BluetoothHidVolumeService(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !hasConnectPermission()) return
         val target = bluetoothAdapter?.bondedDevices?.firstOrNull { it.address == address }
         if (target == null) {
+            cancelConnectTimeout()
             pendingConnectAddress = null
             listener?.onConnectionStateChanged(
                 isConnected = false,
@@ -386,11 +410,14 @@ class BluetoothHidVolumeService(private val context: Context) {
                 connectedDeviceAddress = null,
                 statusText = "NOT PAIRED"
             )
-            listener?.onLog("BT-HID", "Device $address not found in paired Bluetooth list.", isError = true)
+            listener?.onLog("BT-HID", "Device $address not found in bondedDevices.", isError = true)
             return
         }
+        val stateNow = runCatching { hid.getConnectionState(target) }.getOrDefault(-1)
         val ok = runCatching { hid.connect(target) }.getOrDefault(false)
+        listener?.onLog("BT-HID", "hid.connect(${target.name}, prevState=$stateNow) -> $ok")
         if (!ok) {
+            cancelConnectTimeout()
             pendingConnectAddress = null
             listener?.onConnectionStateChanged(
                 isConnected = false,
@@ -401,7 +428,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             )
             listener?.onLog(
                 "BT-HID",
-                "Could not connect to ${target.name ?: address}. Make sure Bluetooth is ON on your Lumia 930.",
+                "hid.connect() returned false for ${target.name ?: address}. Ensure Bluetooth is ON on Lumia 930.",
                 isError = true
             )
         }
@@ -413,8 +440,8 @@ class BluetoothHidVolumeService(private val context: Context) {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             isRegistering = false
             isAppRegistered = registered
+            listener?.onLog("BT-HID", "onAppStatusChanged(registered=$registered, plugged=${pluggedDevice?.address})")
             if (registered) {
-                listener?.onLog("BT-HID", "HID remote profile registered OK!")
                 val targetAddr = pendingConnectAddress
                 val proxy = hidDevice
                 if (targetAddr != null && proxy != null) {
@@ -433,12 +460,21 @@ class BluetoothHidVolumeService(private val context: Context) {
         }
 
         override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
+            val stateName = when (state) {
+                BluetoothProfile.STATE_CONNECTED -> "CONNECTED(2)"
+                BluetoothProfile.STATE_CONNECTING -> "CONNECTING(1)"
+                BluetoothProfile.STATE_DISCONNECTED -> "DISCONNECTED(0)"
+                BluetoothProfile.STATE_DISCONNECTING -> "DISCONNECTING(3)"
+                else -> "STATE($state)"
+            }
             val deviceName = if (hasConnectPermission()) {
                 device?.name?.takeIf { it.isNotBlank() } ?: device?.address ?: "Lumia"
             } else {
                 "Lumia"
             }
             val deviceAddress = device?.address
+            listener?.onLog("BT-HID", "onConnectionStateChanged($deviceName, $stateName)")
+
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     cancelConnectTimeout()
@@ -451,7 +487,6 @@ class BluetoothHidVolumeService(private val context: Context) {
                         connectedDeviceAddress = deviceAddress,
                         statusText = "CONNECTED • $deviceName"
                     )
-                    listener?.onLog("BT-HID", "Connected to $deviceName! Move the volume slider to update Lumia volume.")
                 }
 
                 BluetoothProfile.STATE_CONNECTING -> {
@@ -476,15 +511,41 @@ class BluetoothHidVolumeService(private val context: Context) {
                             connectedDeviceAddress = null,
                             statusText = "DISCONNECTED"
                         )
-                        listener?.onLog("BT-HID", "Disconnected from $deviceName.")
                     }
                 }
             }
         }
+
+        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
+            listener?.onLog("BT-HID", "onGetReport(type=$type, id=$id, size=$bufferSize)")
+            val proxy = hidDevice ?: return
+            val host = device ?: return
+            val emptyReport = when (id.toInt()) {
+                REPORT_ID_KEYBOARD -> ByteArray(8)
+                REPORT_ID_CONSUMER -> ByteArray(1)
+                else -> ByteArray(1)
+            }
+            runCatching { proxy.replyReport(host, type, id, emptyReport) }
+        }
+
+        override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {
+            listener?.onLog("BT-HID", "onSetReport(type=$type, id=$id, len=${data?.size ?: 0})")
+            val proxy = hidDevice ?: return
+            val host = device ?: return
+            runCatching { proxy.reportError(host, BluetoothHidDevice.ERROR_RSP_SUCCESS) }
+        }
+
+        override fun onSetProtocol(device: BluetoothDevice?, protocol: Byte) {
+            listener?.onLog("BT-HID", "onSetProtocol(protocol=$protocol)")
+            val proxy = hidDevice ?: return
+            val host = device ?: return
+            runCatching { proxy.reportError(host, BluetoothHidDevice.ERROR_RSP_SUCCESS) }
+        }
     }
 
     companion object {
-        private const val REPORT_ID_CONSUMER = 1
+        private const val REPORT_ID_KEYBOARD = 1
+        private const val REPORT_ID_CONSUMER = 2
 
         private const val MASK_VOLUME_UP: Byte = 0x01
         private const val MASK_VOLUME_DOWN: Byte = 0x02
@@ -492,14 +553,42 @@ class BluetoothHidVolumeService(private val context: Context) {
         private const val MASK_PLAY_PAUSE: Byte = 0x08
 
         /**
-         * Standard USB HID Consumer Control Report Descriptor (Report ID 1, 1-byte bitfield).
-         * Recognized natively by Windows 10 Mobile Bluetooth HID driver.
+         * Composite USB HID Report Descriptor required by Windows 10 Mobile's Bluetooth HID Host:
+         * - Report ID 1: Standard Boot Keyboard (8 bytes) so Windows 10 Mobile accepts the HID connection
+         * - Report ID 2: Consumer Control (1 byte) for Volume Up, Volume Down, Mute, Play/Pause
          */
         private val HID_REPORT_DESCRIPTOR = byteArrayOf(
+            // === Report ID 1: Standard Keyboard ===
+            0x05.toByte(), 0x01.toByte(), // Usage Page (Generic Desktop)
+            0x09.toByte(), 0x06.toByte(), // Usage (Keyboard)
+            0xA1.toByte(), 0x01.toByte(), // Collection (Application)
+            0x85.toByte(), 0x01.toByte(), //   Report ID (1)
+            0x05.toByte(), 0x07.toByte(), //   Usage Page (Key Codes)
+            0x19.toByte(), 0xE0.toByte(), //   Usage Minimum (224)
+            0x29.toByte(), 0xE7.toByte(), //   Usage Maximum (231)
+            0x15.toByte(), 0x00.toByte(), //   Logical Minimum (0)
+            0x25.toByte(), 0x01.toByte(), //   Logical Maximum (1)
+            0x75.toByte(), 0x01.toByte(), //   Report Size (1)
+            0x95.toByte(), 0x08.toByte(), //   Report Count (8)
+            0x81.toByte(), 0x02.toByte(), //   Input (Data, Var, Abs) - Modifiers
+            0x95.toByte(), 0x01.toByte(), //   Report Count (1)
+            0x75.toByte(), 0x08.toByte(), //   Report Size (8)
+            0x81.toByte(), 0x01.toByte(), //   Input (Const) - Reserved
+            0x95.toByte(), 0x06.toByte(), //   Report Count (6)
+            0x75.toByte(), 0x08.toByte(), //   Report Size (8)
+            0x15.toByte(), 0x00.toByte(), //   Logical Minimum (0)
+            0x25.toByte(), 0x65.toByte(), //   Logical Maximum (101)
+            0x05.toByte(), 0x07.toByte(), //   Usage Page (Key Codes)
+            0x19.toByte(), 0x00.toByte(), //   Usage Minimum (0)
+            0x29.toByte(), 0x65.toByte(), //   Usage Maximum (101)
+            0x81.toByte(), 0x00.toByte(), //   Input (Data, Array) - Keycodes
+            0xC0.toByte(),                // End Collection
+
+            // === Report ID 2: Consumer Control (Volume / Media) ===
             0x05.toByte(), 0x0C.toByte(), // Usage Page (Consumer)
             0x09.toByte(), 0x01.toByte(), // Usage (Consumer Control)
             0xA1.toByte(), 0x01.toByte(), // Collection (Application)
-            0x85.toByte(), 0x01.toByte(), //   Report ID (1)
+            0x85.toByte(), 0x02.toByte(), //   Report ID (2)
             0x15.toByte(), 0x00.toByte(), //   Logical Minimum (0)
             0x25.toByte(), 0x01.toByte(), //   Logical Maximum (1)
             0x75.toByte(), 0x01.toByte(), //   Report Size (1)
