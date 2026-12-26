@@ -182,6 +182,27 @@ data class BuildUiState(
     }
 }
 
+data class BluetoothDeviceItem(
+    val name: String,
+    val address: String,
+    val isLikelyLumia: Boolean = false
+)
+
+data class RemoteVolumeUiState(
+    val isSupported: Boolean = true,
+    val hasPermission: Boolean = false,
+    val isBluetoothEnabled: Boolean = false,
+    val pairedDevices: List<BluetoothDeviceItem> = emptyList(),
+    val selectedDeviceAddress: String? = null,
+    val isConnecting: Boolean = false,
+    val isConnected: Boolean = false,
+    val connectedDeviceName: String? = null,
+    val statusText: String = "DISCONNECTED",
+    val mediaVolumeLevel: Int = 15,
+    val isMuted: Boolean = false,
+    val isSending: Boolean = false
+)
+
 data class DeployUiState(
     val stage: DeployStage = DeployStage.IDLE,
     val isBusy: Boolean = false,
