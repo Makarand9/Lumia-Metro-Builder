@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -35,7 +37,16 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.BluetoothConnected
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -62,6 +73,7 @@ import com.example.model.BuiltPackage
 import com.example.model.DeployFileRef
 import com.example.model.DeployStage
 import com.example.model.DeployUiState
+import com.example.model.RemoteVolumeUiState
 import com.example.ui.components.MetroOutlineButton
 import com.example.ui.components.MetroPivotHeader
 import com.example.ui.components.MetroPrimaryButton
@@ -95,6 +107,7 @@ private sealed class ActiveSlotPickerTarget {
 @Composable
 fun DeployScreen(
     deployState: DeployUiState,
+    remoteVolumeState: RemoteVolumeUiState,
     settings: AppSettings,
     onTestConnection: () -> Unit,
     onRefreshApps: () -> Unit,
@@ -111,9 +124,26 @@ fun DeployScreen(
     onInstallActiveSlots: () -> Unit,
     onLaunchApp: (name: String, packageRelativeId: String) -> Unit,
     onClearLogs: () -> Unit,
+    onRefreshBluetoothDevices: () -> Unit,
+    onSelectBluetoothDevice: (String) -> Unit,
+    onConnectBluetoothHid: () -> Unit,
+    onDisconnectBluetoothHid: () -> Unit,
+    onSetRemoteVolume: (Int) -> Unit,
+    onStepRemoteVolume: (Int) -> Unit,
+    onToggleRemoteMute: () -> Unit,
+    onToggleRemotePlayPause: () -> Unit,
+    onCalibrateRemoteVolumeZero: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var activePickerTarget by remember { mutableStateOf<ActiveSlotPickerTarget?>(null) }
+
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onRefreshBluetoothDevices()
+        }
+    }
 
     // Zero-permission Storage Access Framework picker for .zip, .appx, .appxbundle, and .cer files
     val safPickerLauncher = rememberLauncherForActivityResult(
@@ -244,6 +274,27 @@ fun DeployScreen(
                 }
             }
         }
+
+        // Lumia Remote Volume (Bluetooth HID) Tile
+        LumiaRemoteVolumeCard(
+            state = remoteVolumeState,
+            onRequestPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    onRefreshBluetoothDevices()
+                }
+            },
+            onRefreshDevices = onRefreshBluetoothDevices,
+            onSelectDevice = onSelectBluetoothDevice,
+            onConnect = onConnectBluetoothHid,
+            onDisconnect = onDisconnectBluetoothHid,
+            onSetVolume = onSetRemoteVolume,
+            onStepVolume = onStepRemoteVolume,
+            onToggleMute = onToggleRemoteMute,
+            onTogglePlayPause = onToggleRemotePlayPause,
+            onCalibrateZero = onCalibrateRemoteVolumeZero
+        )
 
         // Auto-extract Local .ZIP / .APPX Import Button
         MetroOutlineButton(
@@ -413,7 +464,7 @@ fun DeployScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = deployState.errorMessage.orEmpty(),
-                    style = MaterialTheme.typography.bodyMedium,
+                                       style = MaterialTheme.typography.bodyMedium,
                     color = MetroWhite
                 )
             }
@@ -649,6 +700,256 @@ private fun DeploySlotRow(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun LumiaRemoteVolumeCard(
+    state: RemoteVolumeUiState,
+    onRequestPermission: () -> Unit,
+    onRefreshDevices: () -> Unit,
+    onSelectDevice: (String) -> Unit,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onSetVolume: (Int) -> Unit,
+    onStepVolume: (Int) -> Unit,
+    onToggleMute: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onCalibrateZero: () -> Unit
+) {
+    var sliderDraft by remember(state.mediaVolumeLevel) {
+        mutableStateOf(state.mediaVolumeLevel.toFloat())
+    }
+
+    MetroSectionHeader(title = "LUMIA REMOTE VOLUME (BLUETOOTH HID)")
+
+    MetroTileSurface(
+        accentBarColor = when {
+            state.isConnected -> MetroGreenBright
+            state.isConnecting -> MetroAmber
+            else -> MetroCyan
+        },
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(if (state.isConnected) MetroGreenBright else MetroBlue),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (state.isConnected) {
+                        Icons.Filled.BluetoothConnected
+                    } else {
+                        Icons.Filled.Bluetooth
+                    },
+                    contentDescription = null,
+                    tint = MetroWhite,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = state.connectedDeviceName ?: "Lumia 930 Volume Remote",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MetroWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = state.statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.isConnected) MetroGreenBright else MetroCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Bluetooth HID triggers the native Lumia volume bar live (W10M Device Portal has no Wi-Fi volume API).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MetroTextSecondary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (!state.hasPermission) {
+            MetroPrimaryButton(
+                text = "GRANT BLUETOOTH PERMISSION",
+                icon = Icons.Filled.Bluetooth,
+                onClick = onRequestPermission,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else {
+            if (state.pairedDevices.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    state.pairedDevices.take(4).forEach { device ->
+                        val selected = device.address == state.selectedDeviceAddress
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (selected) MetroSurfaceElevated else MetroSurfaceSubtle)
+                                .border(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MetroCyan else MetroBorder
+                                )
+                                .clickable(enabled = !state.isConnecting) {
+                                    onSelectDevice(device.address)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = device.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (selected) MetroWhite else MetroTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (device.isLikelyLumia) {
+                                Text(
+                                    text = "LUMIA",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MetroCyan
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            } else {
+                Text(
+                    text = "Pair your Lumia 930 in Android Bluetooth settings, then tap Refresh.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MetroAmber
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (state.isConnected) {
+                    MetroOutlineButton(
+                        text = "DISCONNECT",
+                        icon = Icons.Filled.Close,
+                        onClick = onDisconnect,
+                        borderColor = MetroRed,
+                        contentColor = MetroWhite,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    MetroPrimaryButton(
+                        text = if (state.isConnecting) "CONNECTING…" else "CONNECT BT REMOTE",
+                        icon = Icons.Filled.Bluetooth,
+                        enabled = !state.isConnecting && state.selectedDeviceAddress != null,
+                        onClick = onConnect,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                MetroOutlineButton(
+                    text = "REFRESH",
+                    icon = Icons.Filled.Refresh,
+                    enabled = !state.isConnecting,
+                    onClick = onRefreshDevices,
+                    modifier = Modifier.width(118.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MEDIA & SYSTEM VOLUME",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MetroTextSecondary
+                )
+                Text(
+                    text = if (state.isMuted) "MUTED (0 / 30)" else "${sliderDraft.toInt()} / 30",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (state.isConnected) MetroCyan else MetroTextMuted,
+                    fontFamily = MetroMonoFamily
+                )
+            }
+
+            Slider(
+                value = sliderDraft,
+                onValueChange = { sliderDraft = it },
+                onValueChangeFinished = { onSetVolume(sliderDraft.toInt()) },
+                valueRange = 0f..30f,
+                steps = 29,
+                enabled = state.isConnected && !state.isSending,
+                colors = SliderDefaults.colors(
+                    thumbColor = MetroCyan,
+                    activeTrackColor = MetroBlue,
+                    inactiveTrackColor = MetroBorderStrong,
+                    disabledThumbColor = MetroTextMuted,
+                    disabledActiveTrackColor = MetroBorder
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                MetroOutlineButton(
+                    text = "-1",
+                    icon = Icons.Filled.VolumeDown,
+                    enabled = state.isConnected && !state.isSending,
+                    onClick = { onStepVolume(-1) },
+                    modifier = Modifier.weight(1f)
+                )
+                MetroOutlineButton(
+                    text = "+1",
+                    icon = Icons.Filled.VolumeUp,
+                    enabled = state.isConnected && !state.isSending,
+                    onClick = { onStepVolume(1) },
+                    modifier = Modifier.weight(1f)
+                )
+                MetroOutlineButton(
+                    text = "MUTE",
+                    icon = Icons.Filled.VolumeOff,
+                    enabled = state.isConnected && !state.isSending,
+                    onClick = onToggleMute,
+                    borderColor = if (state.isMuted) MetroRed else MetroBorderStrong,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetroOutlineButton(
+                    text = "SYNC TO 0",
+                    icon = Icons.Filled.Remove,
+                    enabled = state.isConnected && !state.isSending,
+                    onClick = onCalibrateZero,
+                    modifier = Modifier.weight(1f)
+                )
+                MetroOutlineButton(
+                    text = "PLAY / PAUSE",
+                    icon = Icons.Filled.Pause,
+                    enabled = state.isConnected && !state.isSending,
+                    onClick = onTogglePlayPause,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
