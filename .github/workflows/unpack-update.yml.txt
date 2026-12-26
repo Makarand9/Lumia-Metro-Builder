@@ -1,0 +1,119 @@
+name: Auto-Unpack update.zip & Publish APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'update*.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  unpack-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack update*.zip into repo paths
+        id: unpack
+        run: |
+          shopt -s nullglob
+          ZIPS=(update*.zip)
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "No update*.zip found."
+            exit 0
+          fi
+
+          for z in "${ZIPS[@]}"; do
+            echo "Unpacking $z ..."
+            python3 - "$z" << 'PY'
+          import os, sys, zipfile
+          zpath = sys.argv[1]
+          with zipfile.ZipFile(zpath, 'r') as zf:
+              for member in zf.infolist():
+                  name = member.filename.lstrip('/')
+                  if not name or name.endswith('/') or name.startswith('__MACOSX') or '..' in name.split('/'):
+                      continue
+                  os.makedirs(os.path.dirname(name) or '.', exist_ok=True)
+                  with zf.open(member) as src, open(name, 'wb') as dst:
+                      dst.write(src.read())
+                  print(f"  Extracted: {name}")
+          PY
+            rm -f "$z"
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Auto-unpack update.zip"
+            git push origin main
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Ensure release keystore exists
+        run: |
+          if [ ! -f my-upload-key.jks ]; then
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -storepass android \
+              -keypass android \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=${{ github.event.repository.name }},O=Android,C=US"
+          fi
+
+      - name: Build Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: android
+          KEY_PASSWORD: android
+        run: gradle assembleRelease --stacktrace
+
+      - name: Auto-bump version tag & prepare APK
+        id: prep
+        run: |
+          LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          if [[ "$LATEST" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH=$((BASH_REMATCH[3] + 1))
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          else
+            NEXT_TAG="v1.0.1"
+          fi
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          mkdir -p release-apk
+          APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No release APK found!"
+            exit 1
+          fi
+          cp "$APK" "release-apk/${{ github.event.repository.name }}-${NEXT_TAG}.apk"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: ${{ github.event.repository.name }} ${{ steps.prep.outputs.tag }}
+          generate_release_notes: true
+          files: release-apk/*.apk
