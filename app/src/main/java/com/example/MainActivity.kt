@@ -67,6 +67,7 @@ import com.example.model.AppSettings
 import com.example.model.BuildUiState
 import com.example.model.DeployUiState
 import com.example.model.MetroTab
+import com.example.model.RemoteVolumeUiState
 import com.example.ui.screens.ArtifactsScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DeployScreen
@@ -114,6 +115,7 @@ fun LumiaMetroBuilderApp(
     val savedBanner by viewModel.settingsSavedBanner.collectAsStateWithLifecycle()
     val buildState by viewModel.buildState.collectAsStateWithLifecycle()
     val deployState by viewModel.deployState.collectAsStateWithLifecycle()
+    val remoteVolumeState by viewModel.remoteVolumeState.collectAsStateWithLifecycle()
 
     // Keep screen awake during GitHub Actions compilation, artifact download, or Lumia Wi-Fi upload
     val context = LocalContext.current
@@ -205,6 +207,7 @@ fun LumiaMetroBuilderApp(
                         savedBanner = savedBanner,
                         buildState = buildState,
                         deployState = deployState,
+                        remoteVolumeState = remoteVolumeState,
                         viewModel = viewModel,
                         onNavigateTab = { currentTab = it },
                         modifier = if (currentTab == MetroTab.PREVIEW) {
@@ -233,6 +236,7 @@ fun LumiaMetroBuilderApp(
                     savedBanner = savedBanner,
                     buildState = buildState,
                     deployState = deployState,
+                    remoteVolumeState = remoteVolumeState,
                     viewModel = viewModel,
                     onNavigateTab = { currentTab = it },
                     modifier = Modifier
@@ -251,6 +255,7 @@ private fun TabContentHost(
     savedBanner: Boolean,
     buildState: BuildUiState,
     deployState: DeployUiState,
+    remoteVolumeState: RemoteVolumeUiState,
     viewModel: MetroBuilderViewModel,
     onNavigateTab: (MetroTab) -> Unit,
     modifier: Modifier = Modifier
@@ -294,6 +299,7 @@ private fun TabContentHost(
 
         MetroTab.DEPLOY -> DeployScreen(
             deployState = deployState,
+            remoteVolumeState = remoteVolumeState,
             settings = settings,
             onTestConnection = viewModel::testLumiaConnection,
             onRefreshApps = viewModel::refreshInstalledApps,
@@ -310,6 +316,15 @@ private fun TabContentHost(
             onInstallActiveSlots = viewModel::installActiveSlots,
             onLaunchApp = viewModel::launchInstalledApp,
             onClearLogs = viewModel::clearDeployLogs,
+            onRefreshBluetoothDevices = viewModel::refreshBluetoothDevices,
+            onSelectBluetoothDevice = viewModel::selectBluetoothDevice,
+            onConnectBluetoothHid = { viewModel.connectBluetoothHid() },
+            onDisconnectBluetoothHid = viewModel::disconnectBluetoothHid,
+            onSetRemoteVolume = viewModel::setRemoteVolumeLevel,
+            onStepRemoteVolume = viewModel::stepRemoteVolume,
+            onToggleRemoteMute = viewModel::toggleRemoteMute,
+            onToggleRemotePlayPause = viewModel::toggleRemotePlayPause,
+            onCalibrateRemoteVolumeZero = viewModel::calibrateRemoteVolumeToZero,
             modifier = modifier
         )
 
