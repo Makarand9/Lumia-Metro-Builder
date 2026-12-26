@@ -59,6 +59,9 @@ class BluetoothHidVolumeService(private val context: Context) {
     private var isAppRegistered: Boolean = false
 
     @Volatile
+    private var isRegistering: Boolean = false
+
+    @Volatile
     private var connectedDevice: BluetoothDevice? = null
 
     @Volatile
@@ -121,7 +124,7 @@ class BluetoothHidVolumeService(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             if (proxy == null) {
                 runCatching { adapter.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE) }
-            } else if (!isAppRegistered) {
+            } else if (!isAppRegistered && !isRegistering) {
                 registerHidApp(proxy)
             }
         }
@@ -186,6 +189,8 @@ class BluetoothHidVolumeService(private val context: Context) {
         val proxy = hidDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && isAppRegistered) {
             initiateHidConnect(proxy, address)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && isRegistering) {
+            listener?.onLog("BT-HID", "Waiting for HID registration to finish…")
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null) {
             registerHidApp(proxy)
         } else {
@@ -247,6 +252,7 @@ class BluetoothHidVolumeService(private val context: Context) {
         }
         hidDevice = null
         isAppRegistered = false
+        isRegistering = false
         connectedDevice = null
         callbackExecutor.shutdownNow()
     }
@@ -310,6 +316,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             if (profile == BluetoothProfile.HID_DEVICE) {
                 hidDevice = null
                 isAppRegistered = false
+        isRegistering = false
                 connectedDevice = null
                 listener?.onConnectionStateChanged(
                     isConnected = false,
@@ -324,19 +331,31 @@ class BluetoothHidVolumeService(private val context: Context) {
 
     @RequiresApi(Build.VERSION_CODES.P)
     @SuppressLint("MissingPermission")
-    private fun registerHidApp(hid: BluetoothHidDevice) {
+    private fun registerHidApp(hid: BluetoothHidDevice, retryAfterUnregister: Boolean = true) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !hasConnectPermission()) return
+        if (isAppRegistered || isRegistering) return
+        isRegistering = true
         val sdpSettings = BluetoothHidDeviceAppSdpSettings(
             "Lumia Metro Remote",
             "Volume & Media HID Controller",
             "Lumia Metro Builder",
-            BluetoothHidDevice.SUBCLASS1_KEYBOARD,
+            BluetoothHidDevice.SUBCLASS1_NONE,
             HID_REPORT_DESCRIPTOR
         )
         val registered = runCatching {
             hid.registerApp(sdpSettings, null, null, callbackExecutor, createHidCallback())
         }.getOrDefault(false)
         if (!registered) {
+            if (retryAfterUnregister) {
+                runCatching { hid.unregisterApp() }
+                callbackExecutor.schedule({
+                    isRegistering = false
+                    registerHidApp(hid, retryAfterUnregister = false)
+                }, 400L, TimeUnit.MILLISECONDS)
+                return
+            }
+            isRegistering = false
+            cancelConnectTimeout()
             pendingConnectAddress = null
             listener?.onConnectionStateChanged(
                 isConnected = false,
@@ -347,7 +366,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             )
             listener?.onLog(
                 "BT-HID",
-                "Failed to register Bluetooth HID remote. Close any other Bluetooth keyboard/remote app and retry.",
+                "Failed to register Bluetooth HID remote. Close any other Bluetooth remote app and retry.",
                 isError = true
             )
         }
@@ -392,8 +411,10 @@ class BluetoothHidVolumeService(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun createHidCallback() = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            isRegistering = false
             isAppRegistered = registered
             if (registered) {
+                listener?.onLog("BT-HID", "HID remote profile registered OK!")
                 val targetAddr = pendingConnectAddress
                 val proxy = hidDevice
                 if (targetAddr != null && proxy != null) {
