@@ -283,7 +283,15 @@ fun DeployScreen(
         LumiaRemoteVolumeCard(
             state = remoteVolumeState,
             onRequestPermission = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    btPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.BLUETOOTH_CONNECT,
+                            Manifest.permission.BLUETOOTH_ADVERTISE,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     btPermissionLauncher.launch(
                         arrayOf(
                             Manifest.permission.BLUETOOTH_CONNECT,

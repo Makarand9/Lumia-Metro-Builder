@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.BluetoothHidVolumeService
+import com.example.data.LumiaHidForegroundService
 import com.example.data.DevicePortalService
 import com.example.data.GeminiUwpService
 import com.example.data.GitHubCompilerService
@@ -43,7 +44,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
     private val geminiService = GeminiUwpService()
     private val gitHubService = GitHubCompilerService(application)
     private val portalService = DevicePortalService(application)
-    private val btVolumeService = BluetoothHidVolumeService(application)
+    private val btVolumeService = LumiaHidForegroundService.getSharedHidService(application)
 
     private val idCounter = AtomicLong(10L)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -86,12 +87,36 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                         statusText = statusText
                     )
                 }
+                val snap = _remoteVolumeState.value
+                if (isConnected) {
+                    LumiaHidForegroundService.startOrUpdate(
+                        context = getApplication(),
+                        isStart = true,
+                        deviceName = connectedDeviceName ?: "Lumia 930",
+                        volumeLevel = snap.mediaVolumeLevel,
+                        isMuted = snap.isMuted,
+                        statusText = statusText
+                    )
+                } else if (!isConnecting) {
+                    LumiaHidForegroundService.stop(getApplication())
+                }
             }
 
             override fun onLog(tag: String, message: String, isError: Boolean) {
                 appendDeployLog(tag, message, if (isError) LogLevel.ERROR else LogLevel.INFO)
             }
         })
+        LumiaHidForegroundService.activeBridge = object : LumiaHidForegroundService.ServiceBridge {
+            override fun currentDeviceName(): String? = _remoteVolumeState.value.connectedDeviceName
+            override fun currentVolume(): Int = _remoteVolumeState.value.mediaVolumeLevel
+            override fun isMuted(): Boolean = _remoteVolumeState.value.isMuted
+            override fun currentStatusText(): String = _remoteVolumeState.value.statusText
+            override fun onStepVolume(delta: Int) = stepRemoteVolume(delta)
+            override fun onDisconnectRequested() = disconnectBluetoothHid()
+            override fun onServiceLog(tag: String, message: String, isError: Boolean) {
+                appendDeployLog(tag, message, if (isError) LogLevel.ERROR else LogLevel.INFO)
+            }
+        }
         if (btVolumeService.hasConnectPermission()) {
             refreshBluetoothDevices()
         }
@@ -980,6 +1005,21 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
 
     fun disconnectBluetoothHid() {
         btVolumeService.disconnect()
+        LumiaHidForegroundService.stop(getApplication())
+    }
+
+    private fun syncHidNotification() {
+        val snap = _remoteVolumeState.value
+        if (snap.isConnected) {
+            LumiaHidForegroundService.startOrUpdate(
+                context = getApplication(),
+                isStart = false,
+                deviceName = snap.connectedDeviceName ?: "Lumia 930",
+                volumeLevel = snap.mediaVolumeLevel,
+                isMuted = snap.isMuted,
+                statusText = snap.statusText
+            )
+        }
     }
 
     fun setRemoteVolumeLevel(targetLevel: Int) {
@@ -1004,6 +1044,8 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
             _remoteVolumeState.update { it.copy(isSending = false) }
             if (!ok) {
                 appendDeployLog("BT-HID", "Volume command did not reach Lumia. Reconnect Bluetooth HID.", LogLevel.WARNING)
+            } else {
+                syncHidNotification()
             }
         }
     }
@@ -1028,6 +1070,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
             _remoteVolumeState.update { it.copy(isSending = false) }
             if (ok) {
                 appendDeployLog("BT-HID", "Lumia volume ${if (delta > 0) "+" else ""}$delta -> $nextLevel/30", LogLevel.INFO)
+                syncHidNotification()
             }
         }
     }
@@ -1044,6 +1087,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
             _remoteVolumeState.update { it.copy(isSending = false) }
             if (ok) {
                 appendDeployLog("BT-HID", "Toggled Mute on Lumia 930.", LogLevel.INFO)
+                syncHidNotification()
             }
         }
     }
@@ -1076,12 +1120,17 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
             btVolumeService.sendVolumeStep(up = false, count = 30)
             _remoteVolumeState.update { it.copy(mediaVolumeLevel = 0, isMuted = true, isSending = false) }
             appendDeployLog("BT-HID", "Lumia volume synced to 0/30.", LogLevel.SUCCESS)
+            syncHidNotification()
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        btVolumeService.release()
+        // Keep shared Bluetooth HID connection alive if connected in background foreground service
+        if (!_remoteVolumeState.value.isConnected) {
+            btVolumeService.disconnect()
+            LumiaHidForegroundService.stop(getApplication())
+        }
     }
 
     private fun registerBuiltPackageAndLoadDeploySlots(pkg: BuiltPackage) {
