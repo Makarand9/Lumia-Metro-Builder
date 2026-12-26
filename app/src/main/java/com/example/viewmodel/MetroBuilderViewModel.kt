@@ -937,6 +937,9 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
         val supported = btVolumeService.isSupported()
         val hasPerm = btVolumeService.hasConnectPermission()
         val btOn = btVolumeService.isBluetoothEnabled()
+        if (hasPerm && btOn) {
+            btVolumeService.ensureHidRegistered()
+        }
         val paired = if (hasPerm && btOn) btVolumeService.getPairedDevices() else emptyList()
         _remoteVolumeState.update { state ->
             val preferred = state.selectedDeviceAddress

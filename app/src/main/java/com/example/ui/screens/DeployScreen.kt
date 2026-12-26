@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.net.Uri
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -137,10 +140,11 @@ fun DeployScreen(
 ) {
     var activePickerTarget by remember { mutableStateOf<ActiveSlotPickerTarget?>(null) }
 
+    val context = LocalContext.current
     val btPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.any { it }) {
             onRefreshBluetoothDevices()
         }
     }
@@ -280,9 +284,23 @@ fun DeployScreen(
             state = remoteVolumeState,
             onRequestPermission = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    btPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.BLUETOOTH_CONNECT,
+                            Manifest.permission.BLUETOOTH_ADVERTISE
+                        )
+                    )
                 } else {
                     onRefreshBluetoothDevices()
+                }
+            },
+            onPairAsHid = {
+                onRefreshBluetoothDevices()
+                runCatching {
+                    val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                        putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+                    }
+                    context.startActivity(intent)
                 }
             },
             onRefreshDevices = onRefreshBluetoothDevices,
@@ -710,6 +728,7 @@ private fun DeploySlotRow(
 private fun LumiaRemoteVolumeCard(
     state: RemoteVolumeUiState,
     onRequestPermission: () -> Unit,
+    onPairAsHid: () -> Unit,
     onRefreshDevices: () -> Unit,
     onSelectDevice: (String) -> Unit,
     onConnect: () -> Unit,
@@ -848,11 +867,20 @@ private fun LumiaRemoteVolumeCard(
                         contentColor = MetroWhite,
                         modifier = Modifier.weight(1f)
                     )
+                } else if (state.isConnecting) {
+                    MetroOutlineButton(
+                        text = "CANCEL CONNECT",
+                        icon = Icons.Filled.Close,
+                        onClick = onDisconnect,
+                        borderColor = MetroAmber,
+                        contentColor = MetroWhite,
+                        modifier = Modifier.weight(1f)
+                    )
                 } else {
                     MetroPrimaryButton(
-                        text = if (state.isConnecting) "CONNECTING…" else "CONNECT BT REMOTE",
+                        text = "CONNECT BT REMOTE",
                         icon = Icons.Filled.Bluetooth,
-                        enabled = !state.isConnecting && state.selectedDeviceAddress != null,
+                        enabled = state.selectedDeviceAddress != null,
                         onClick = onConnect,
                         modifier = Modifier.weight(1f)
                     )
@@ -863,6 +891,19 @@ private fun LumiaRemoteVolumeCard(
                     enabled = !state.isConnecting,
                     onClick = onRefreshDevices,
                     modifier = Modifier.width(118.dp)
+                )
+            }
+
+            if (!state.isConnected) {
+                Spacer(modifier = Modifier.height(8.dp))
+                MetroOutlineButton(
+                    text = "PAIR AS HID REMOTE (120s)",
+                    icon = Icons.Filled.Bluetooth,
+                    enabled = !state.isConnecting,
+                    onClick = onPairAsHid,
+                    borderColor = MetroCyan,
+                    contentColor = MetroWhite,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
 

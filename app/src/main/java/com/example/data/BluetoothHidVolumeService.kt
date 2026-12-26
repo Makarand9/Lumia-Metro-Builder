@@ -20,6 +20,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Turns the Android phone into a standard Bluetooth HID Consumer Control remote
@@ -45,7 +47,9 @@ class BluetoothHidVolumeService(private val context: Context) {
     private val bluetoothAdapter: BluetoothAdapter?
         get() = bluetoothManager?.adapter
 
-    private val callbackExecutor = Executors.newSingleThreadExecutor()
+    private val callbackExecutor = Executors.newSingleThreadScheduledExecutor()
+    @Volatile
+    private var connectTimeoutTask: ScheduledFuture<*>? = null
     private val sendMutex = Mutex()
 
     @Volatile
@@ -88,6 +92,7 @@ class BluetoothHidVolumeService(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun getPairedDevices(): List<BluetoothDeviceItem> {
         if (!isSupported() || !hasConnectPermission()) return emptyList()
+        ensureHidRegistered()
         val bonded = bluetoothAdapter?.bondedDevices.orEmpty()
         return bonded.map { device ->
             val name = device.name?.takeIf { it.isNotBlank() } ?: "Bluetooth Device"
@@ -106,6 +111,46 @@ class BluetoothHidVolumeService(private val context: Context) {
             compareByDescending<BluetoothDeviceItem> { it.isLikelyLumia }
                 .thenBy { it.name.lowercase() }
         )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun ensureHidRegistered() {
+        if (!isSupported() || !hasConnectPermission() || !isBluetoothEnabled()) return
+        val adapter = bluetoothAdapter ?: return
+        val proxy = hidDevice
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (proxy == null) {
+                runCatching { adapter.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE) }
+            } else if (!isAppRegistered) {
+                registerHidApp(proxy)
+            }
+        }
+    }
+
+    private fun cancelConnectTimeout() {
+        connectTimeoutTask?.cancel(false)
+        connectTimeoutTask = null
+    }
+
+    private fun scheduleConnectTimeout(targetLabel: String, address: String) {
+        cancelConnectTimeout()
+        connectTimeoutTask = callbackExecutor.schedule({
+            if (pendingConnectAddress == address && connectedDevice == null) {
+                pendingConnectAddress = null
+                listener?.onConnectionStateChanged(
+                    isConnected = false,
+                    isConnecting = false,
+                    connectedDeviceName = null,
+                    connectedDeviceAddress = null,
+                    statusText = "TIMED OUT • RE-PAIR AS HID"
+                )
+                listener?.onLog(
+                    "BT-HID",
+                    "Connection to $targetLabel timed out (10s). Unpair Pixel on Lumia, tap REFRESH here, then pair from Lumia Bluetooth settings.",
+                    isError = true
+                )
+            }
+        }, 10L, TimeUnit.SECONDS)
     }
 
     @SuppressLint("MissingPermission")
@@ -136,6 +181,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             statusText = "CONNECTING TO $targetLabel…"
         )
         listener?.onLog("BT-HID", "Connecting HID volume remote to $targetLabel ($address)…")
+        scheduleConnectTimeout(targetLabel, address)
 
         val proxy = hidDevice
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && proxy != null && isAppRegistered) {
@@ -164,6 +210,7 @@ class BluetoothHidVolumeService(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        cancelConnectTimeout()
         pendingConnectAddress = null
         val proxy = hidDevice
         val device = connectedDevice
@@ -183,6 +230,7 @@ class BluetoothHidVolumeService(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun release() {
+        cancelConnectTimeout()
         pendingConnectAddress = null
         val proxy = hidDevice
         val adapter = bluetoothAdapter
@@ -372,6 +420,7 @@ class BluetoothHidVolumeService(private val context: Context) {
             val deviceAddress = device?.address
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    cancelConnectTimeout()
                     connectedDevice = device
                     pendingConnectAddress = null
                     listener?.onConnectionStateChanged(
@@ -396,6 +445,7 @@ class BluetoothHidVolumeService(private val context: Context) {
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (connectedDevice?.address == deviceAddress || pendingConnectAddress == deviceAddress) {
+                        cancelConnectTimeout()
                         connectedDevice = null
                         pendingConnectAddress = null
                         listener?.onConnectionStateChanged(
