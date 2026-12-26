@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.BluetoothHidVolumeService
 import com.example.data.DevicePortalService
 import com.example.data.GeminiUwpService
 import com.example.data.GitHubCompilerService
@@ -19,6 +20,7 @@ import com.example.model.DependencySlot
 import com.example.model.DeployFileRef
 import com.example.model.DeployStage
 import com.example.model.DeployUiState
+import com.example.model.RemoteVolumeUiState
 import com.example.model.LogEntry
 import com.example.model.LogLevel
 import com.example.model.PipelineStage
@@ -41,6 +43,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
     private val geminiService = GeminiUwpService()
     private val gitHubService = GitHubCompilerService(application)
     private val portalService = DevicePortalService(application)
+    private val btVolumeService = BluetoothHidVolumeService(application)
 
     private val idCounter = AtomicLong(10L)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -56,6 +59,44 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
 
     private val _deployState = MutableStateFlow(createInitialDeployState())
     val deployState: StateFlow<DeployUiState> = _deployState.asStateFlow()
+    private val _remoteVolumeState = MutableStateFlow(
+        RemoteVolumeUiState(
+            isSupported = btVolumeService.isSupported(),
+            hasPermission = btVolumeService.hasConnectPermission(),
+            isBluetoothEnabled = btVolumeService.isBluetoothEnabled()
+        )
+    )
+    val remoteVolumeState: StateFlow<RemoteVolumeUiState> = _remoteVolumeState.asStateFlow()
+
+    init {
+        btVolumeService.setListener(object : BluetoothHidVolumeService.Listener {
+            override fun onConnectionStateChanged(
+                isConnected: Boolean,
+                isConnecting: Boolean,
+                connectedDeviceName: String?,
+                connectedDeviceAddress: String?,
+                statusText: String
+            ) {
+                _remoteVolumeState.update { state ->
+                    state.copy(
+                        isConnected = isConnected,
+                        isConnecting = isConnecting,
+                        connectedDeviceName = connectedDeviceName,
+                        selectedDeviceAddress = connectedDeviceAddress ?: state.selectedDeviceAddress,
+                        statusText = statusText
+                    )
+                }
+            }
+
+            override fun onLog(tag: String, message: String, isError: Boolean) {
+                appendDeployLog(tag, message, if (isError) LogLevel.ERROR else LogLevel.INFO)
+            }
+        })
+        if (btVolumeService.hasConnectPermission()) {
+            refreshBluetoothDevices()
+        }
+    }
+
 
     private var cachedRepoManifestXml: String? = null
     private var activeChatJob: Job? = null
@@ -471,7 +512,7 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                 }
                 appendBuildLog(
                     "COMPILE",
-                    "Polling GitHub Actions runs?per_page=1 every 10s (keeping screen awake)…",
+                                        "Polling GitHub Actions runs?per_page=1 every 10s (keeping screen awake)…",
                     LogLevel.STEP
                 )
 
@@ -888,6 +929,156 @@ class MetroBuilderViewModel(application: Application) : AndroidViewModel(applica
                 appendDeployLog("ERROR", e.message ?: "Launch failed.", LogLevel.ERROR)
             }
         }
+    }
+
+    // === LUMIA REMOTE VOLUME (BLUETOOTH HID) ===
+
+    fun refreshBluetoothDevices() {
+        val supported = btVolumeService.isSupported()
+        val hasPerm = btVolumeService.hasConnectPermission()
+        val btOn = btVolumeService.isBluetoothEnabled()
+        val paired = if (hasPerm && btOn) btVolumeService.getPairedDevices() else emptyList()
+        _remoteVolumeState.update { state ->
+            val preferred = state.selectedDeviceAddress
+                ?.takeIf { addr -> paired.any { it.address == addr } }
+                ?: paired.firstOrNull { it.isLikelyLumia }?.address
+                ?: paired.firstOrNull()?.address
+            state.copy(
+                isSupported = supported,
+                hasPermission = hasPerm,
+                isBluetoothEnabled = btOn,
+                pairedDevices = paired,
+                selectedDeviceAddress = preferred,
+                statusText = when {
+                    !supported -> "REQUIRES ANDROID 9+"
+                    !hasPerm -> "PERMISSION NEEDED"
+                    !btOn -> "BLUETOOTH OFF"
+                    state.isConnected -> state.statusText
+                    paired.isEmpty() -> "PAIR LUMIA IN BT SETTINGS"
+                    else -> "READY TO CONNECT"
+                }
+            )
+        }
+    }
+
+    fun selectBluetoothDevice(address: String) {
+        _remoteVolumeState.update { it.copy(selectedDeviceAddress = address) }
+    }
+
+    fun connectBluetoothHid(address: String? = null) {
+        refreshBluetoothDevices()
+        val target = address ?: _remoteVolumeState.value.selectedDeviceAddress
+        if (target.isNullOrBlank()) {
+            appendDeployLog("BT-HID", "Pair your Lumia 930 in Android Bluetooth settings first.", LogLevel.WARNING)
+            return
+        }
+        btVolumeService.connectToDevice(target)
+    }
+
+    fun disconnectBluetoothHid() {
+        btVolumeService.disconnect()
+    }
+
+    fun setRemoteVolumeLevel(targetLevel: Int) {
+        val clamped = targetLevel.coerceIn(0, 30)
+        val currentState = _remoteVolumeState.value
+        if (!currentState.isConnected) {
+            _remoteVolumeState.update { it.copy(mediaVolumeLevel = clamped) }
+            return
+        }
+        val delta = clamped - currentState.mediaVolumeLevel
+        if (delta == 0) return
+
+        _remoteVolumeState.update {
+            it.copy(
+                mediaVolumeLevel = clamped,
+                isMuted = clamped == 0,
+                isSending = true
+            )
+        }
+        viewModelScope.launch {
+            val ok = btVolumeService.sendVolumeStep(up = delta > 0, count = kotlin.math.abs(delta))
+            _remoteVolumeState.update { it.copy(isSending = false) }
+            if (!ok) {
+                appendDeployLog("BT-HID", "Volume command did not reach Lumia. Reconnect Bluetooth HID.", LogLevel.WARNING)
+            }
+        }
+    }
+
+    fun stepRemoteVolume(delta: Int) {
+        if (delta == 0) return
+        val currentState = _remoteVolumeState.value
+        val nextLevel = (currentState.mediaVolumeLevel + delta).coerceIn(0, 30)
+        if (!currentState.isConnected) {
+            appendDeployLog("BT-HID", "Connect to your Lumia 930 over Bluetooth first.", LogLevel.WARNING)
+            return
+        }
+        _remoteVolumeState.update {
+            it.copy(
+                mediaVolumeLevel = nextLevel,
+                isMuted = nextLevel == 0,
+                isSending = true
+            )
+        }
+        viewModelScope.launch {
+            val ok = btVolumeService.sendVolumeStep(up = delta > 0, count = kotlin.math.abs(delta))
+            _remoteVolumeState.update { it.copy(isSending = false) }
+            if (ok) {
+                appendDeployLog("BT-HID", "Lumia volume ${if (delta > 0) "+" else ""}$delta -> $nextLevel/30", LogLevel.INFO)
+            }
+        }
+    }
+
+    fun toggleRemoteMute() {
+        val currentState = _remoteVolumeState.value
+        if (!currentState.isConnected) {
+            appendDeployLog("BT-HID", "Connect to your Lumia 930 over Bluetooth first.", LogLevel.WARNING)
+            return
+        }
+        _remoteVolumeState.update { it.copy(isMuted = !it.isMuted, isSending = true) }
+        viewModelScope.launch {
+            val ok = btVolumeService.sendMuteToggle()
+            _remoteVolumeState.update { it.copy(isSending = false) }
+            if (ok) {
+                appendDeployLog("BT-HID", "Toggled Mute on Lumia 930.", LogLevel.INFO)
+            }
+        }
+    }
+
+    fun toggleRemotePlayPause() {
+        val currentState = _remoteVolumeState.value
+        if (!currentState.isConnected) {
+            appendDeployLog("BT-HID", "Connect to your Lumia 930 over Bluetooth first.", LogLevel.WARNING)
+            return
+        }
+        _remoteVolumeState.update { it.copy(isSending = true) }
+        viewModelScope.launch {
+            val ok = btVolumeService.sendPlayPause()
+            _remoteVolumeState.update { it.copy(isSending = false) }
+            if (ok) {
+                appendDeployLog("BT-HID", "Sent Play/Pause to Lumia 930.", LogLevel.INFO)
+            }
+        }
+    }
+
+    fun calibrateRemoteVolumeToZero() {
+        val currentState = _remoteVolumeState.value
+        if (!currentState.isConnected) {
+            appendDeployLog("BT-HID", "Connect to your Lumia 930 over Bluetooth first.", LogLevel.WARNING)
+            return
+        }
+        _remoteVolumeState.update { it.copy(mediaVolumeLevel = 0, isMuted = true, isSending = true) }
+        viewModelScope.launch {
+            appendDeployLog("BT-HID", "Syncing Lumia volume down to 0/30…", LogLevel.STEP)
+            btVolumeService.sendVolumeStep(up = false, count = 30)
+            _remoteVolumeState.update { it.copy(mediaVolumeLevel = 0, isMuted = true, isSending = false) }
+            appendDeployLog("BT-HID", "Lumia volume synced to 0/30.", LogLevel.SUCCESS)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        btVolumeService.release()
     }
 
     private fun registerBuiltPackageAndLoadDeploySlots(pkg: BuiltPackage) {
